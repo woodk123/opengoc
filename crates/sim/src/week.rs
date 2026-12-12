@@ -2196,10 +2196,11 @@ fn week_end(run: &mut Run, opts: &WeekOptions, at_ending: &mut dyn FnMut(&mut Wo
         let r = crate::police_week::mayor_week_with(w, &mut |w| started = Some(crate::election_shares::start_world(w).map(|_| ())));
         match (r, started) {
             (Some(false), _) => Status::Done,
-            (Some(true), Some(Ok(()))) => Status::Partial(
-                "sim::police_week::mayor_week; week counter past 21: election started (sim::election_shares::start_world 0x4BCD00; \r
-                 emulator: sds.02 field-equal, run 50 c; other candidate picks code-read)",
-            ),
+            // 0x4C32F0 clears the mayor's life state before 0x4BCD00. tools/parity_election.py compares
+            // the mayor with the last judge or a newly created judge, including the subsequent hostility
+            // pull, both candidate links, the live seed and ID counter and all 25 saved chunks.
+            (Some(true), Some(Ok(()))) if w.gang_count() == crate::gang_slots::ORIGINAL_GANGS => Status::Done,
+            (Some(true), Some(Ok(()))) => Status::Partial("election started with a non-original gang count"),
             (Some(true), Some(Err(e))) => Status::Partial(e),
             (Some(true), None) => Status::Partial("election start not run"),
             (None, _) => Status::Skipped,

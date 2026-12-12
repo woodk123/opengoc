@@ -13,6 +13,9 @@
 // original behavior even though interactive game sessions now enable fixes by default.
 //
 // Needs OPENGOC_GAME_EXE or OPENGOC_GAME_DIR for the rules tables and art. Writes only NG_OUT.
+// For a continuous, synchronized original-mode run use tools/parity_replay.py.
+#[path = "support/replay.rs"]
+mod replay;
 use formats::GameDir;
 use sim::rng::GameRng;
 use sim::tick::TickState;
@@ -28,7 +31,28 @@ fn assets(g: &GameDir) -> GameAssets {
     let heads = formats::heads::parse(&g.read("Graphics/Interface/640/Heads.dat").unwrap()).unwrap();
     let people = formats::people::parse(&g.read("Graphics/PeopleSprites.dat").unwrap()).unwrap();
     let names = formats::names::parse(&formats::pack::unpack(&g.read("Data/Names/Names.dat").unwrap()).unwrap()).unwrap();
-    GameAssets::from_files(&loc, &heads, &people.look_groups, &names).with_people_anims(&people)
+    // Match Session::load_assets. Without the scripts a marker expires
+    // before 0x51D1A0 can refresh its block and consume the look draws.
+    let damage = formats::locations::parse_damage(&g.read("Graphics/Damage.dat").unwrap()).unwrap();
+    let vehicles = formats::vehicles::parse(&g.read("Graphics/VehicleAndStreetFurnitureSprites.dat").unwrap()).unwrap();
+    GameAssets::from_files(&loc, &heads, &people.look_groups, &names)
+        .with_people_anims(&people)
+        .with_damage(&damage)
+        .with_vehicle_parts(&vehicles)
+}
+
+#[test]
+#[ignore = "requires the installed simulation assets"]
+fn replay_has_the_sessions_marker_scripts_and_vehicle_parts() {
+    let g = game_dir().expect("game installation");
+    let loaded = assets(&g);
+    let damage = formats::locations::parse_damage(&g.read("Graphics/Damage.dat").unwrap()).unwrap();
+    let expected = sim::map_markers::MarkerData::from_damage(&damage);
+    assert!(!expected.scripts.is_empty());
+    assert_eq!(loaded.markers.as_deref().expect("missing marker scripts"), &expected);
+    let vehicles = formats::vehicles::parse(&g.read("Graphics/VehicleAndStreetFurnitureSprites.dat").unwrap()).unwrap();
+    let parts: Vec<u8> = vehicles.types.iter().map(|v| v.parts.len().min(255) as u8).collect();
+    assert_eq!(loaded.vehicle_parts.expect("missing vehicle parts"), parts);
 }
 
 fn tick_state(g: &GameDir, w: &World) -> TickState {
@@ -60,6 +84,11 @@ fn main() {
     let s = formats::save::parse(&file).unwrap_or_else(|e| panic!("{}: {e}", Path::new(&save).display()));
     let raw = s.raw.clone();
     let mut w = World::from_save(s, formats::tables::Tables::load(&g).expect("tables")).after_game_load().with_assets(assets(&g));
+    if kind == "replay" {
+        assert!(seed.is_none(), "compare the loader's own RNG state");
+        let st = tick_state(&g, &w);
+        return replay::run(w, st, raw, Path::new(&out));
+    }
     if std::env::var_os("NG_TRACE_RNG").is_some() {
         eprintln!("COUNTER after load: {}", w.game.city.g_16f4);
     }

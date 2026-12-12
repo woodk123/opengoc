@@ -6,6 +6,7 @@ r"""The render-comparison suite: the original's own drawing against the port's, 
 SUITE.txt is a small text file (keep it, and its work folder, outside the repo: it names the install and saves).
 
     game_dir = C:\...\<selected-folder>           # the install (read only)
+    game_exe = C:\...\<selected-file>             # or set OPENGOC_GAME_EXE
     port_exe = C:\...\game.exe                     # default: target/release/game.exe
     work_dir = C:\...\work                         # snapshots, original surfaces, port frames, pictures
     save w10 | C:\...\w10.bin | C:/.../Saved Games/Week 10.012       # name | the unpacked save | the save the port loads
@@ -31,11 +32,12 @@ size / parts are the harness's; by design, not a gap).
 `ui_scale=2` with `view_size=2560x1440` (or `3840x2160`): the port's hi-res UI scale (a port-only picture - the original
 has no UI scale - for eyeballing and the length checks, not the pixel comparison). `res` is 640, 800 or 1024.
 
-Per save the original is run once (the saved-game load is the slow part, 69-130 s; `work_dir/<save>.snap` keeps the
-loaded game for later runs), frames in the order of their ticks, then screen size. Output: one line per frame (pixels
+The saved-game load is the slow part. `work_dir/<save>.snap` keeps the loaded game for later runs.
+Each street frame starts from that snapshot because drawing can change walkers. Output: one line per frame (pixels
 compared, pixels differing, the sprite-call counts) and a markdown table (`--table`). Counts only: the pictures of the
 frames that differ go to `work_dir/pics` for a person to look at, never into the repo.
 """
+import os
 import pathlib
 import re
 import subprocess
@@ -93,10 +95,10 @@ def parse(path):
 
 
 def run_port(exe, game_dir, args, env=None, cwd=None):
-    import os
     e = dict(os.environ)
     e.update(env or {})
-    p = subprocess.run([str(exe), '--game-dir', str(game_dir), '--original-bugs', '--mute'] + [str(a) for a in args], capture_output=True,
+    select = ['--game-exe', e['OPENGOC_GAME_EXE']] if e.get('OPENGOC_GAME_EXE') else []
+    p = subprocess.run([str(exe), '--game-dir', str(game_dir), *select, '--original-bugs', '--mute'] + [str(a) for a in args], capture_output=True,
                        text=True, cwd=cwd, env=e)
     return p.returncode, p.stdout + p.stderr
 
@@ -147,12 +149,24 @@ def run_suite(suite_path, only=None, no_oracle=False, table=None, repo=None):
     cfg, saves, frames = parse(suite_path)
     repo = pathlib.Path(repo or pathlib.Path(__file__).resolve().parent.parent)
     game = cfg['game_dir']
+    original = cfg.get('game_exe') or os.environ.get('OPENGOC_GAME_EXE')
+    if not original and not no_oracle:
+        from pe_emu import selected_executable
+        original = selected_executable(game)
+    if not no_oracle and (not original or not pathlib.Path(original).is_file()):
+        raise ValueError('select the original executable with game_exe or OPENGOC_GAME_EXE')
+    port_env = {'OPENGOC_GAME_EXE': str(original)} if original else {}
     exe = cfg.get('port_exe') or str(repo / 'target' / 'release' / 'game.exe')
     work = pathlib.Path(cfg['work_dir'])
     for sub in ('port', 'orig', 'pics'):
         (work / sub).mkdir(parents=True, exist_ok=True)
     if only:
         frames = [f for f in frames if f.name in only]
+        missing = only.difference(fr.name for fr in frames)
+        if missing:
+            raise ValueError(f'unknown frame names: {sorted(missing)}')
+    if not frames:
+        raise ValueError('no frames selected')
     org_res = sorted({f.res for f in frames if f.kind == 'organiser'})
     for res_ in org_res:  # the organiser frames are read through the book picture's palette (docs/ui-parity.md)
         pal = rc.organiser_palette(game, res_)
@@ -178,16 +192,19 @@ def run_suite(suite_path, only=None, no_oracle=False, table=None, repo=None):
                 args += ['--ticks', fr.opts['ticks']]
             if 'at' in fr.opts:
                 args += ['--at', fr.opts['at']]
-            rc_, out = run_port(exe, game, args, {'GOC_STREET_DRAWS': str(draws)})
+            rc_, out = run_port(exe, game, args, {**port_env, 'GOC_STREET_DRAWS': str(draws)})
             # the centred street's scroll at this view size: a `street` snapshot of the same state
             probe = work / 'port' / f'{fr.name}.probe.png'
             rc2, out2 = run_port(exe, game, ['--save', save_path, '--res', fr.res, '--png', probe, '--view', 'street']
-                                 + (['--ticks', fr.opts['ticks']] if 'ticks' in fr.opts else []))
+                                 + (['--ticks', fr.opts['ticks']] if 'ticks' in fr.opts else []), port_env)
+            if rc2:
+                fr.result = {'error': f'port scroll probe exited with {rc2}'}
+                continue
             m = re.search(r'scroll (-?\d+),(-?\d+)', out2)
         else:
-            rc_, out = run_port(exe, game, port_args(fr, save_path, png), {'GOC_STREET_DRAWS': str(draws)})
+            rc_, out = run_port(exe, game, port_args(fr, save_path, png), {**port_env, 'GOC_STREET_DRAWS': str(draws)})
             m = re.search(r'scroll (-?\d+),(-?\d+)', out)
-        if not png.exists() or (fr.kind not in ('plan', 'organiser', 'building') and not m):
+        if rc_ or not png.exists() or (fr.kind not in ('plan', 'organiser', 'building') and not m):
             print(f'{fr.name}: the port made no picture ({out.strip().splitlines()[-1:] if out.strip() else rc_})')
             fr.result = {'error': 'no port picture'}
             continue
@@ -197,7 +214,11 @@ def run_suite(suite_path, only=None, no_oracle=False, table=None, repo=None):
         # one original run per save; the organiser frames of each screen size get a run of their own (a second
         # Organiser_open in one process reuses the first one's picture objects) and each building frame its own
         # (a third `Popups_add_location` of one run makes no window: measured, `-> 0 new window(s)`)
-        key = fr.name if fr.kind == 'building' else (fr.res if fr.kind == 'organiser' else None)
+        # Every port screenshot starts a fresh process. In the original
+        # 0x5C2C30 may change people's goals and advance the RNG, even
+        # between two frames at the same tick. Do not carry those edits
+        # over to a different screenshot or to a later tick prefix.
+        key = fr.name if fr.kind in ('street', 'street-ui', 'building') else (fr.res if fr.kind == 'organiser' else None)
         lines = scripts.setdefault((fr.save, key), [])
         fr.orig_names = []
         if fr.kind == 'street':
@@ -251,7 +272,7 @@ def run_suite(suite_path, only=None, no_oracle=False, table=None, repo=None):
             text.append(l)
         script.write_text('\n'.join(text) + '\n')
         if not no_oracle:
-            cmd = [sys.executable, str(repo / 'tools' / 'oracle' / 'render_oracle.py'), '--game', game, '--save', saves[save][0],
+            cmd = [sys.executable, str(repo / 'tools' / 'oracle' / 'render_oracle.py'), '--game-exe', str(original), '--save', saves[save][0],
                    '--script', str(script), '--out', str(out_prefix), '--snapshot', str(work / f'{save}.snap')]
             p = subprocess.run(cmd, capture_output=True, text=True)
             (work / 'orig' / f'{save}.{org_res or "all"}.log').write_text(p.stdout + p.stderr)
@@ -263,6 +284,9 @@ def run_suite(suite_path, only=None, no_oracle=False, table=None, repo=None):
                 (out_prefix.parent / f'{save}.{m_.group(1)}.rect').write_text(','.join(str(v) for v in rect))
             bad = [l for l in p.stdout.splitlines() if 'FAILED' in l or 'STOPPED' in l]
             print(f'original, save {save}{f" at {org_res}" if org_res else ""}: {len(text)} script lines, exit {p.returncode}' + (f', {bad[:2]}' if bad else ''))
+            if p.returncode or bad:
+                # A surface left by an earlier invocation is not a reference for this run.
+                return 1
     # compare
     rows = []
     for fr in frames:

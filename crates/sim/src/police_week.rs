@@ -2524,8 +2524,9 @@ pub fn prune_event_texts(w: &mut World) -> (usize, usize) {
 /// step 17. On the mayor: `Civilian_set_pos` 0x5D1E50 to his own position (refreshes `+0x6C` from the tile and
 /// puts him at the head of his tile's entity list, unless his life state is 3), life state `+0x24 & 0x38000000` = 0,
 /// sprite `+0x11` = 2, `+0x0E` = `+0x10` = 0, animation `+0x59` = 0x48A750(`+0x58`, 2); the week counter
-/// `+0x70` (object `+0xB8`) += 1 and past 21 back to 0 with the election start 0x4BCD00 (game `+0x2554`, **not
-/// ported**: returned as `true`). Then the police (game `+0x29C`) and every judge (game list `+0xE4`) move 1/10
+/// `+0x70` (object `+0xB8`) += 1 and past 21 back to 0. This helper returns `true` when an election is due.
+/// The weekly turn uses [`mayor_week_with`] to run [`crate::election_shares::start_world`] at that point.
+/// Then the police (game `+0x29C`) and every judge (game list `+0xE4`) move 1/10
 /// towards the mayor's hostility: `Actor_hostility_add` 0x5A2B10 of `(mayor − them) / 10` (C division) per gang.
 /// No RNG. `None` without a mayor. Golden: 0x4C32F0 in the emulator (EmuCall, fabricated mayor / police / judge,
 /// test `mayor_week_golden`).

@@ -591,6 +591,35 @@ mod tests {
         assert_eq!((e.week, e.hold, e.count), (1, true, 2));
     }
 
+    // 0x4BCD00, tools/parity_election.py. The second search sees the first pick's flag.
+    #[test]
+    fn start_replaces_the_previous_race_and_searches_again() {
+        use StartPick::{Judge, Mayor, NewJudge};
+        for (alive, mut flags, picks, after) in [
+            (true, vec![0, 0, 0], [Mayor, Judge(2)], vec![0, 0, 1]),
+            (true, vec![0, 1, 0], [Mayor, NewJudge], vec![0, 1, 0, 1]),
+            (true, vec![1, 1, 1], [Mayor, NewJudge], vec![1, 1, 1, 1]),
+            (false, vec![0, 0, 0], [Judge(2), NewJudge], vec![0, 0, 1, 1]),
+            (false, vec![0, 0, 1], [NewJudge, NewJudge], vec![0, 0, 1, 1, 1]),
+            (false, vec![1, 1, 1], [NewJudge, NewJudge], vec![1, 1, 1, 1, 1]),
+        ] {
+            let mut e = Election { week: 3, hold: false, count: 6, civilians: [Some(1); 2], gangs: [Some(0); 4], votes: [11; 6] };
+            assert_eq!(election_start(&mut e, alive, &mut flags), Some(picks));
+            assert_eq!(flags, after);
+            assert_eq!(e, Election { week: 1, hold: true, count: 2, ..Election::default() });
+        }
+    }
+
+    #[test]
+    fn empty_list_has_no_defined_judge_in_either_slot() {
+        // The PE reads an uninitialised pointer at 0x4BCE47 (first search) or 0x4BCF9F (second).
+        for alive in [false, true] {
+            let mut flags = vec![];
+            assert_eq!(election_start(&mut Election::default(), alive, &mut flags), None);
+            assert!(flags.is_empty());
+        }
+    }
+
     #[test]
     fn own_gang_object_keeps_its_hostility() {
         let mut v = Voter { class: 0x1C, ..Default::default() };

@@ -41,6 +41,7 @@
 //   end                         run the case: prints "case <name> ok=<bool> draws=<n> seed=<hex>" and the reads
 // Every game random draw (0x712500) is counted; "hit" lines name the caller chain of each draw ("v" option).
 // @category OpenGOC
+import java.math.BigInteger;
 import java.nio.*;
 import java.nio.file.*;
 import java.util.*;
@@ -50,10 +51,10 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.mem.MemoryBlock;
 
 public class EmuWeekSaveLoop extends GhidraScript {
-	// A copy of tools/ghidra_scripts/EmuWeekSave.java (the author's file is not edited) with one change: "gamesave"
+	// A copy of tools/ghidra_scripts/EmuWeekSave.java (the author's file is not edited) extended for live replay. "gamesave"
 	// stubs the file save 0x5F1000 and lets Game_save 0x65D320 return, so the same case can run ticks after a
 	// checkpoint -- the full player loop of several weeks in one emulator session (tools/week_chain.py, docs).
-	// Everything else (the spec language, the load, the stubs) is EmuWeekSave.java's.
+	// tools/parity_replay.py adds replay, street and stopending to the original spec language.
 	static final long GAME_RAND = 0x712500, CRT_RAND = 0x76b160, SEED = 0x9008e4, FIND_ID = 0x664e30;
 	Emu e;
 	long game;
@@ -205,6 +206,15 @@ public class EmuWeekSaveLoop extends GhidraScript {
 			"5cee30:8:0"));
 		hooks.addAll(a.subList(3, a.size()));
 		List<String> rest = e.parseHooks(hooks);
+		if (rest.contains("fbi53")) {
+			// Older Emu helpers accept but ignore pc53. Stop after each x87
+			// arithmetic operation of 0x4F5860, before its result is consumed.
+			for (long pc : new long[] { 0x4f598d, 0x4f5995, 0x4f599f, 0x4f59a5 }) {
+				fbi53.add(pc);
+				e.bp(pc);
+			}
+			println("fbi53 active");
+		}
 		boolean verbose = rest.contains("v");
 
 		// --- construct and load (EmuWeek.java) ---
@@ -388,6 +398,7 @@ public class EmuWeekSaveLoop extends GhidraScript {
 		}
 
 		String cname = null;
+		boolean replay = false;
 		long func = 0, thisPtr = 0;
 		List<Long> args = new ArrayList<>();
 		List<String[]> reads = new ArrayList<>();
@@ -402,6 +413,7 @@ public class EmuWeekSaveLoop extends GhidraScript {
 			case "case":
 				restore();
 				vars.clear();
+				replay = false;
 				hold = 0x12345678L;
 				cname = t[1];
 				func = 0;
@@ -616,33 +628,63 @@ public class EmuWeekSaveLoop extends GhidraScript {
 				println("gamesave " + line.trim().substring(9).trim() + " reached=" + saved[0] + " run=" + gok + " chunks=" + written.keySet() + " seed=" + Long.toHexString(e.u32(SEED)));
 				break;
 			}
+			case "replay":
+				// Opt in to live replay. Thread-local CRT state is not in the save.
+				hold = Long.parseUnsignedLong(t[1], 16);
+				replay = true;
+				replayState("load");
+				break;
+			case "stopending":
+				if (e.read(game + 0x16d0, 1)[0] != 0) {
+					println("replay ending " + (e.read(game + 0x16d0, 1)[0] & 255));
+					e.emu.dispose();
+					return;
+				}
+				break;
+			case "street":
 			case "pre": {
+				// 'street speed' runs to the actual flag. 0 leaves speed under game
+				// control, 1..10 requests that speed before EACH tick on both sides.
+				boolean street = t[0].equals("street");
+				int speed = street ? Integer.parseInt(t[1]) : 0;
+				if (street) {
+					if (!replay || speed < 0 || speed > 10 || e.u32(game + 0x16e8) != 0)
+						throw new IllegalArgumentException("bad street setup");
+					t = new String[] { "pre", "663ef0", "g" };
+				}
 				// "pre <func hex> <this expr> [arg ...]": a set-up call (draws not counted)
 				long[] pa = new long[t.length - 3];
 				for (int k = 3; k < t.length; k++) {
 					pa[k - 3] = expr(t[k]);
 				}
-				e.call(Long.parseLong(t[1], 16), expr(t[2]), pa);
-				boolean pok = e.run(pc -> {
-					if (probe(pc)) return true;
-					if (pc == CRT_RAND) {
-						// as in "end": the CRT rand() from hold (the pre-calls' speeches run the same state on)
-						hold = (hold * 214013L + 2531011L) & 0xFFFFFFFFL;
-						e.ret(0, (hold >> 16) & 0x7FFF);
-						return true;
-					}
-					if (pc == GAME_RAND) {
-						if (tracing) {
-							println("D " + Long.toHexString(e.u32(SEED)) + chain(10));
+				int ticks = 0;
+				do {
+					if (street && ++ticks > 25000) throw new IllegalStateException("no week boundary");
+					if (speed != 0) e.write(game + 0x16d8, le(speed, 1));
+					e.call(Long.parseLong(t[1], 16), expr(t[2]), pa);
+					boolean pok = e.run(pc -> {
+						if (probe(pc)) return true;
+						if (pc == CRT_RAND) {
+							// as in "end": the CRT rand() from hold (the pre-calls' speeches run the same state on)
+							hold = (hold * 214013L + 2531011L) & 0xFFFFFFFFL;
+							e.ret(0, (hold >> 16) & 0x7FFF);
+							return true;
 						}
-						e.emu.step(getMonitor());
-						return true;
+						if (pc == GAME_RAND) {
+							if (tracing) {
+								println("D " + Long.toHexString(e.u32(SEED)) + chain(10));
+							}
+							e.emu.step(getMonitor());
+							return true;
+						}
+						return false;
+					});
+					if (!pok) {
+						println("pre-call " + t[1] + " failed");
+						if (replay) throw new IllegalStateException("incomplete replay");
 					}
-					return false;
-				});
-				if (!pok) {
-					println("pre-call " + t[1] + " failed");
-				}
+					if (replay) replayState(t[1]);
+				} while (street && e.u32(game + 0x16e8) == 0);
 				break;
 			}
 			case "fill": {
@@ -797,9 +839,16 @@ public class EmuWeekSaveLoop extends GhidraScript {
 					println("  at " + st[k]);
 				}
 				println("  emulated pc " + Long.toHexString(e.emu.getExecutionAddress().getOffset()));
+				if (replay) throw ex;
 			}
 		}
 		e.emu.dispose();
+	}
+
+	void replayState(String op) throws Exception {
+		println("replay " + op + " seed=" + Long.toHexString(e.u32(SEED)) + " crt=" + Long.toHexString(hold)
+			+ " time=" + e.u32(game + 0x16dc) + " end=" + e.u32(game + 0x16e8)
+			+ " ids=" + e.u32(game + 0x16f4));
 	}
 
 	void person(String label, String path, long p) throws Exception {
@@ -920,8 +969,29 @@ public class EmuWeekSaveLoop extends GhidraScript {
 	final Set<Long> gprobes = new HashSet<>();
 
 	final Set<Long> xprobes = new HashSet<>();
+	final Set<Long> fbi53 = new HashSet<>();
+
+	// __setdefaultprecision (0x770450) selects a 53-bit significand. Ghidra
+	// retains all 64 significand bits in ST0. Round ties to even while
+	// preserving the x87 sign and exponent. This routine's operands are
+	// finite and normal or zero (integer ratios and bounded byte values).
+	static BigInteger round53(BigInteger v) {
+		int tail = v.intValue() & 0x7ff;
+		BigInteger rounded = v.shiftRight(11);
+		if (tail > 0x400 || (tail == 0x400 && rounded.testBit(0))) {
+			rounded = rounded.add(BigInteger.ONE);
+			// Carry into the exponent restores the explicit leading one.
+			rounded = rounded.setBit(52);
+		}
+		return rounded.shiftLeft(11);
+	}
 
 	boolean probe(long pc) throws Exception {
+		if (fbi53.contains(pc)) {
+			e.emu.writeRegister("ST0", round53(e.emu.readRegister("ST0")));
+			e.emu.step(getMonitor());
+			return true;
+		}
 		if (xprobes.contains(pc)) {
 			long c = e.reg("ECX"), sp = e.reg("ESP");
 			StringBuilder sb = new StringBuilder("X " + Long.toHexString(pc) + " seed=" + Long.toHexString(e.u32(SEED)) + " ecx=" + Long.toHexString(c) + " at=");
