@@ -25,9 +25,8 @@
 //! ([`person_sample`], docs/systems/frontend7.md). The original has **no footsteps**: the samples 0x33..0x3A
 //! that audio.md first called footsteps play for a person in life state 1 (dying).
 //!
-//! Not yet ported (`TODO`): the street scan's map-object samples (plazas, businesses, kinds 7/8; they need the tile
-//! kind bytes listed in audio.md), the modulated loops (records of the array `g_sound +0x2780`), and exact handling of
-//! the original `g_sound +0x2800` Doppler enable gate.
+//! Map-object samples use `map_sample`. The modulated loops of the array
+//! `g_sound +0x2780` still need separate verification.
 
 use crate::audio::positional;
 use crate::street::{map_units, StreetView};
@@ -227,6 +226,9 @@ pub struct Voice {
 /// thread's (`crate::crt::with_main`: the scan runs in the street view's update, 0x7093ED, run 50 f6).
 #[derive(Debug, Default, Clone)]
 pub struct Scan {
+    /// Sound manager +0x2800. The constructor (0x6A5690) clears it and
+    /// 0x6A57B0 leaves it off even after successful sound initialization.
+    doppler_enabled: bool,
     recs: Vec<(Key, Rec)>,
     /// The keys copied to the playing list (`*g_sound`) by the last `Sound_start_top`: the records whose state a
     /// rebuild carries over (0x6A8580).
@@ -968,10 +970,14 @@ fn start_top(st: &mut Scan, bank: &formats::sound::SoundBank, max: usize) -> Vec
                 continue;
             }
             st.held.insert(*k);
-            // TODO(verify): the original also gates this on `g_sound +0x2800`; only the sample-byte behavior is
-            // known here, so this currently applies Doppler whenever that byte is nonzero.
-            let frequency_hz = crate::audio::doppler_frequency(r.doppler_factor, r.previous_distance, r.distance);
-            r.previous_distance = r.distance;
+            // 0x6AABD0 only updates +0x24 when both gates are on.
+            let frequency_hz = if st.doppler_enabled && r.doppler_factor != 0 {
+                let hz = crate::audio::doppler_frequency(r.doppler_factor, r.previous_distance, r.distance);
+                r.previous_distance = r.distance;
+                hz
+            } else {
+                formats::sound::SAMPLE_RATE
+            };
             out.push(Voice { key: *k, sample: r.sample, prio: r.prio, loudness: r.loudness, pan: r.pan, looping: r.flags & flag::LOOP != 0, start, frequency_hz });
             n += 1;
         } else if r.flags & flag::VOICE != 0 {
@@ -1271,6 +1277,36 @@ mod tests {
         let mut r = Rec::default();
         queue_sample(&mut q, &mut r, 0, None);
         assert!(q.done && r.flags == 0);
+    }
+
+    #[test]
+    fn initialized_sound_manager_keeps_the_sample_rate() {
+        let sample = formats::sound::Sample { offset: 0, len: 0, id: 0, flags: 0, params: [0, 0, 0, 8, 0] };
+        let bank = formats::sound::SoundBank {
+            header: formats::sound::Header { raw: [0; 13] },
+            samples: vec![sample],
+            records: Vec::new(),
+        };
+        let mut scan = Scan::default();
+        scan.recs.push((Key::Part(ObjId(1), 0), Rec {
+            flags: flag::START, prio: 1, distance: 100, doppler_factor: sample.doppler(), ..Default::default()
+        }));
+        for distance in [100, 200, 100] {
+            scan.recs[0].1.distance = distance;
+            let voices = start_top(&mut scan, &bank, 1);
+            assert_eq!(voices[0].frequency_hz, formats::sound::SAMPLE_RATE);
+            assert_eq!(scan.recs[0].1.previous_distance, 0);
+        }
+        // Exercise the non-default manager state separately.
+        scan.doppler_enabled = true;
+        assert_eq!(start_top(&mut scan, &bank, 1)[0].frequency_hz, formats::sound::SAMPLE_RATE);
+        scan.recs[0].1.distance = 200;
+        assert_eq!(start_top(&mut scan, &bank, 1)[0].frequency_hz, 22_069);
+        assert_eq!(scan.recs[0].1.previous_distance, 200);
+        scan.recs[0].1.doppler_factor = 0;
+        scan.recs[0].1.distance = 500;
+        assert_eq!(start_top(&mut scan, &bank, 1)[0].frequency_hz, formats::sound::SAMPLE_RATE);
+        assert_eq!(scan.recs[0].1.previous_distance, 200);
     }
 
     /// `Sound_start_top`: at most `max` voices counted, a start fails while every copy of its sample sounds, the

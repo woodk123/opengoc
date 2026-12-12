@@ -424,6 +424,14 @@ impl Street {
         (self.at.0 + mid(cx, 0), self.at.1 + mid(cy, 1))
     }
 
+    /// The original street collector updates walkers before making their
+    /// draw records. Hit tests and copies of an already drawn frame are pure.
+    pub fn prepare_people(&self, s: &mut Session) {
+        let ids = crate::street::periodic_people(&s.world, &self.map.tiles, &self.view);
+        let tick = &mut s.tick;
+        crate::crt::on_main(&mut s.world, |w| sim::tick::run::street_periodic(w, tick, &ids));
+    }
+
     /// Draws the view into the frame at (x, y) (with the zoom: the zoomed picture, the client's size).
     pub fn render(&mut self, f: &mut Frame, art: &Art, s: &Session, x: i32, y: i32) {
         #[cfg(feature = "mods")]

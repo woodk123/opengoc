@@ -53,6 +53,49 @@ pub fn category(kind: u8) -> Option<usize> {
 /// The list titles (`0x47FE00`).
 pub static TITLES: crate::news::NewsList<4> = crate::news::NewsList::new([News::TitleCombat, News::TitleGangsters, News::TitleFailed, News::TitleWaiting]);
 
+/// 0x481E20 skips three lines and compares from the second byte of
+/// the next line. For a gang member the skipped byte is the colour
+/// escape, leaving the ink and quoted name. An unaffiliated person's
+/// name is inline, so the fourth line is empty. Snapshot this when
+/// the message arrives, before a promotion or reuse of the object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sighting {
+    Line(Vec<u8>),
+    // A bare World in a simulation test may have no Names.dat.
+    Indices(u8, u8, u8, u8, u8, u8),
+}
+
+fn sighting(w: &World, id: ObjId) -> Option<Sighting> {
+    let data = &w.obj(id).data;
+    let h = data.hood_base()?;
+    let g = gang_number(h.flags);
+    if g == 0xF {
+        return None;
+    }
+    let ink = gang_ink(w, slot(w, g));
+    let line = |first: &[u8], nick: &[u8], last: &[u8]| {
+        let mut bytes = [first, b" \"", nick, b"\" ", last].concat();
+        bytes.truncate(bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len()));
+        bytes.insert(0, ink);
+        Sighting::Line(bytes)
+    };
+    if let crate::world::ObjData::Gang(boss) = data {
+        fn field(s: &[u8]) -> &[u8] {
+            s.split(|&c| c == 0).next().unwrap_or_default()
+        }
+        return Some(line(field(&boss.first_name), field(&boss.nick_name), field(&boss.second_name)));
+    }
+    let a = data.actor()?;
+    let (sex, group) = crate::new_game::sex_and_group(w.layout, a).unwrap_or((0, 0));
+    if let Some(names) = &w.assets {
+        let get = |index, which| names.name_get(index, group, which, sex);
+        if let (Some(first), Some(nick), Some(last)) = (get(a.face, 1), get(h.nickname, 3), get(a.face_part, 2)) {
+            return Some(line(first, nick, last));
+        }
+    }
+    Some(Sighting::Indices(ink, sex, group, a.face, h.nickname, a.face_part))
+}
+
 /// One message of a log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogMessage {
@@ -68,6 +111,7 @@ pub struct LogMessage {
     /// The order type of the order reports (kinds 8 to 11; printed by `Order_name` 0x561450 = the `crime.txt`
     /// record's crime string); 0 for the other kinds.
     pub order: u8,
+    sighting: Option<Sighting>,
 }
 
 impl LogMessage {
@@ -216,8 +260,7 @@ pub struct MessageLogs {
     pub logs: [Log; crate::gang_slots::MAX_GANGS],
     /// Global 0x79B64C (the next message number).
     pub next_id: u32,
-    /// Set whenever the local player's log gets a message while not muted and the list had no alert yet (the
-    /// original plays 0x6ABA50 and flashes the button 0x74E470 then); the front end clears it.
+    /// Pending local notification (0x6ABA50). The front end clears it after playback.
     pub beep: bool,
 }
 
@@ -351,7 +394,7 @@ impl MessageLogs {
             return false;
         }
         let Some(log) = self.logs.get_mut(usize::from(gang)) else { return false };
-        // 0x481E20: the same kind (kinds 0 and 7: and the same text; 7's compared line is always empty) within
+        // 0x481E20: the same kind (kinds 0 and 7 also compare text) within
         // 1000 sub-units drops the new message; farther away it replaces the old one (taking its number).
         let list = &mut log.lists[cat];
         let mut i = 0;
@@ -359,6 +402,7 @@ impl MessageLogs {
             let o = &list[i];
             let same = o.kind == m.kind
                 && match m.kind {
+                    KIND_SEEN => o.sighting == m.sighting,
                     KIND_UNDER_ATTACK => o.who == m.who && same_place(w, o.pos, m.pos),
                     _ => true,
                 };
@@ -380,10 +424,9 @@ impl MessageLogs {
         }
         list.push(m);
         let local = usize::from(w.values.g_505) == usize::from(gang);
-        if local {
-            if !log.alert[cat] {
-                self.beep = !log.muted;
-            }
+        // 0x481C20 checks the list filter at +0x8C, not the unread bit at +0x88.
+        if local && !log.muted && !option_flags::list_filter(w.values.option_flags.unwrap_or(0), cat) {
+            self.beep = true;
         }
         log.alert[cat] = true;
         log.added[cat] = log.added[cat].wrapping_add(1);
@@ -402,14 +445,14 @@ impl MessageLogs {
             return false;
         }
         let id = self.new_id();
-        self.add(w, gang, LogMessage { id, kind: KIND_UNDER_ATTACK, who, seen: None, pos, order: 0 })
+        self.add(w, gang, LogMessage { sighting: None, id, kind: KIND_UNDER_ATTACK, who, seen: None, pos, order: 0 })
     }
 
     /// Fan edition (`gang_merger`): "The bankrupt gang of <seen> has joined forces with mine!" from `who` (the gang
     /// that took it over), at `pos` (no gate: every gang hears of it).
     pub fn merger(&mut self, w: &World, gang: u8, who: ObjId, seen: ObjId, pos: Pos) -> bool {
         let id = self.new_id();
-        self.add(w, gang, LogMessage { id, kind: KIND_MERGER, who, seen: Some(seen), pos, order: 0 })
+        self.add(w, gang, LogMessage { sighting: None, id, kind: KIND_MERGER, who, seen: Some(seen), pos, order: 0 })
     }
 
     /// 0x480700: the fight-on line told by `who`, at the other's position `pos`.
@@ -418,7 +461,7 @@ impl MessageLogs {
             return false;
         }
         let id = self.new_id();
-        self.add(w, gang, LogMessage { id, kind: KIND_FIGHT, who, seen: None, pos, order: 0 })
+        self.add(w, gang, LogMessage { sighting: None, id, kind: KIND_FIGHT, who, seen: None, pos, order: 0 })
     }
 
     /// 0x481000: "I've just seen <seen> moving round here!" told by `who`, at the seen person's position.
@@ -429,7 +472,7 @@ impl MessageLogs {
             return false;
         }
         let id = self.new_id();
-        self.add(w, gang, LogMessage { id, kind: KIND_SEEN, who, seen: Some(seen), pos, order: 0 })
+        self.add(w, gang, LogMessage { sighting: sighting(w, seen), id, kind: KIND_SEEN, who, seen: Some(seen), pos, order: 0 })
     }
 
     /// One of the makers 0x4808C0 / 0x480A90 / 0x480C60 / 0x480E30 (`kind` = its `KIND_*`): about `who`, at his
@@ -445,7 +488,7 @@ impl MessageLogs {
             return false;
         }
         let id = self.new_id();
-        self.add(w, gang, LogMessage { id, kind, who, seen: None, pos, order: 0 })
+        self.add(w, gang, LogMessage { sighting: None, id, kind, who, seen: None, pos, order: 0 })
     }
 
     /// One of the order reports 0x481290 / 0x481670 / 0x481860 (`kind` = [`KIND_ORDER_FAILED`] /
@@ -457,7 +500,7 @@ impl MessageLogs {
             return false;
         }
         let id = self.new_id();
-        self.add(w, gang, LogMessage { id, kind, who, seen: None, pos, order })
+        self.add(w, gang, LogMessage { sighting: None, id, kind, who, seen: None, pos, order })
     }
 
     /// `MessageLog_week_clear` 0x482450 (×4, in the weekly turn): all four lists (`+8`, `+0x28`, `+0x48`, `+0x68`)
@@ -489,7 +532,14 @@ pub fn gang_number(flags_84: u32) -> u8 {
 
 fn with_logs(w: &mut World, f: impl FnOnce(&mut MessageLogs, &World)) {
     let mut l = std::mem::take(&mut w.message_log);
+    let pending = std::mem::take(&mut l.beep);
     f(&mut l, w);
+    // 0x481DDA returns from 0x74E470 before the rest of this tick runs.
+    // A notification awaiting playback must not reset speed a second time.
+    if l.beep {
+        w.game.city.g_16d8 = 1;
+    }
+    l.beep |= pending;
     w.message_log = l;
 }
 
@@ -548,6 +598,79 @@ pub fn pos_of(w: &World, id: ObjId) -> Option<Pos> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs the installed scenario and tables"]
+    fn sightings_compare_the_named_person_at_message_time() {
+        let dir = formats::GameDir::locate(&[]).unwrap();
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = World::from_save(save, tables);
+        w.values.g_505 = 0;
+        w.values.option_flags = Some(0);
+        let (who, a, b) = (w.gangs[0].boss, w.gangs[1].boss, w.gangs[2].boss);
+        let pos = pos_of(&w, who).unwrap();
+        let mut logs = MessageLogs::default();
+        let name = |w: &mut World, i, initial| {
+            let g = crate::week::gang_data_mut(w, i);
+            g.base.flags = (g.base.flags & !0x1f) | 1;
+            g.first_name = [0; 14];
+            g.first_name[0] = initial;
+            g.second_name = [0; 14];
+            g.nick_name = [0; 14];
+        };
+        name(&mut w, 1, b'A');
+        name(&mut w, 2, b'B');
+        assert!(logs.seen(&w, 0, who, a, pos));
+        assert!(logs.seen(&w, 0, who, b, pos));
+        assert!(!logs.seen(&w, 0, who, a, pos));
+        // Reusing an object must not rewrite the earlier message.
+        name(&mut w, 1, b'C');
+        assert!(logs.seen(&w, 0, who, a, pos));
+        name(&mut w, 2, b'A');
+        assert!(!logs.seen(&w, 0, who, b, pos));
+        assert_eq!(logs.logs[0].lists[1].len(), 3);
+    }
+
+    #[test]
+    #[ignore = "needs the installed scenario and tables"]
+    fn local_messages_reset_speed_even_with_an_unread_alert() {
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = World::from_save(save, tables);
+        w.values.g_505 = 0;
+        let who = w.gangs[0].boss;
+        let pos = pos_of(&w, who).unwrap();
+        for (cat, kind) in [KIND_DEAD, KIND_KIDNAPPED, KIND_ORDER_FAILED, KIND_ORDER_START].into_iter().enumerate() {
+            for mask in 0..16 {
+                let (unread, muted, filtered) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+                let gang = usize::from(mask & 8 != 0);
+                let reset = gang == 0 && !muted && !filtered;
+                w.message_log.beep = false;
+                w.game.city.g_16d8 = 10;
+                w.values.option_flags = Some(option_flags::set_list_filter(0, cat, filtered));
+                let log = &mut w.message_log.logs[gang];
+                let before = log.added[cat];
+                log.muted = muted;
+                log.alert[cat] = unread;
+                with_logs(&mut w, |logs, world| {
+                    assert!(logs.add(world, gang as u8, LogMessage { sighting: None, id: before, kind, who, seen: None, pos, order: 0 }));
+                });
+                assert!(w.message_log.logs[gang].alert[cat]);
+                assert_eq!(w.message_log.logs[gang].added[cat], before + 1);
+                assert_eq!(w.game.city.g_16d8, if reset { 1 } else { 10 }, "list {cat}, mask {mask}");
+                assert_eq!(w.message_log.beep, reset);
+            }
+        }
+        // The UI hasn't drained a previous sound. A muted message cannot
+        // cancel it or slow the clock again after a manual speed change.
+        w.message_log.beep = true;
+        w.message_log.logs[0].muted = true;
+        w.game.city.g_16d8 = 10;
+        dead(&mut w, who, 0, pos);
+        assert_eq!((w.message_log.beep, w.game.city.g_16d8), (true, 10));
+    }
 
     /// The original 0x60C590 in the emulator on the `tools/newscases.py` maps (`tools/logplacecases.py`).
     #[test]

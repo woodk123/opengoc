@@ -41,7 +41,7 @@
 //!   again and shows the next message, or the previous one when it was the last).
 //! - The filters: `+0x8C + k` = a tooltip saying the type no longer slows accelerated time: `MessageLog_add`
 //!   0x481C20 beeps (0x6ABA50) and resets the clock speed (0x74E470) only for an unfiltered list of an unmuted log
-//!   (the front end applies it to the sim's beep, main.rs). `+0x92 + j` is the makers' gate (sim
+//!   (sim::message_log applies it when the message arrives). `+0x92 + j` is the makers' gate (sim
 //!   `MessageLogs::wanted`: Red..Orange by the colour of the person's gang, Police / FBI for the raid makers).
 //! - Saved (run 32 H): 0x482BC0 writes the filters as one dword into chunk 9 and 0x482C50 reads it back on the
 //!   local log (`sim::message_log::option_flags`, `World::values.option_flags`); [`LogUi::load_flags`] /
@@ -645,6 +645,22 @@ impl LogUi {
         self.fan_filter = std::array::from_fn(|c| sim::message_log::fan_filter(w, c + 4));
     }
 
+    pub fn suppress_slowdowns(&mut self, w: &mut sim::world::World) {
+        self.filter = [true; 4];
+        self.store_flags(w);
+    }
+
+    /// A loaded game has new lists and its own 0x482C50 filter settings.
+    pub fn new_world(&mut self, w: &sim::world::World) {
+        *self = Self::default();
+        self.load_flags(w);
+    }
+
+    /// 0x482450 clears +0xA4 together with the local log's mute flag.
+    pub fn week_clear(&mut self) {
+        self.override_on = false;
+    }
+
     /// The window's filters into the World's option flags (what 0x482BC0 saves; the sim's gate reads them).
     pub fn store_flags(&self, w: &mut sim::world::World) {
         use sim::message_log::option_flags as of;
@@ -678,6 +694,7 @@ fn place(m: &LogMessage) -> (i32, i32) {
 }
 
 /// The local log's new-message flags `+0x88 + list`.
+#[cfg(test)]
 pub fn local_alerts(s: &Session) -> [bool; 4] {
     s.world.message_log.logs.get(usize::from(s.world.values.g_505)).map(|l| l.alert).unwrap_or_default()
 }
@@ -690,6 +707,47 @@ pub fn newest_place(s: &Session, i: usize) -> Option<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs the installed scenario and tables"]
+    fn perf_filters_reach_the_live_message_log() {
+        let dir = formats::GameDir::locate(&[]).unwrap();
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = sim::world::World::from_save(save, tables);
+        let mut ui = LogUi::default();
+        w.values.option_flags = Some(1 << 6);
+        ui.load_flags(&w);
+        ui.suppress_slowdowns(&mut w);
+        let mut loaded = LogUi::default();
+        loaded.load_flags(&w);
+        assert_eq!(loaded.filter, [true; 4]);
+        assert!(loaded.gang_filter[5]);
+    }
+
+    #[test]
+    #[ignore = "needs the installed scenario and tables"]
+    fn replacing_a_game_restores_the_new_world_filters() {
+        let dir = formats::GameDir::locate(&[]).unwrap();
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = sim::world::World::from_save(save, tables);
+        w.values.option_flags = Some((1 << 8) | (1 << 6));
+        let mut ui = LogUi { filter: [true; 4], override_on: true, added_seen: [3; 4], ..Default::default() };
+        ui.new_world(&w);
+        assert_eq!(ui.filter, [false, true, false, false]);
+        assert!(ui.gang_filter[5]);
+        assert_eq!(ui.added_seen, [0; 4]);
+        assert!(!ui.override_on);
+    }
+
+    #[test]
+    fn weekly_clear_resets_override_but_retains_filters() {
+        let mut ui = LogUi { override_on: true, filter: [true; 4], ..Default::default() };
+        ui.week_clear();
+        assert!(!ui.override_on);
+        assert_eq!(ui.filter, [true; 4]);
+    }
 
     #[test]
     fn strip_frames_and_help() {

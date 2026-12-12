@@ -1284,6 +1284,25 @@ pub fn collect_rect(sx: i32, sy: i32, cols: i32, rows: i32, flip: bool) -> (i32,
     r
 }
 
+/// The main list of each street tile before sorting, as walked at
+/// 0x5C2CC3. Bodies and people inside buildings do not get this call.
+pub fn periodic_people(w: &World, tiles: &TileIndex, view: &StreetView) -> Vec<ObjId> {
+    let mut ids = Vec::new();
+    walk(view.sx, view.sy - 1, (view.w >> 5) + 7, (view.h >> 5) + 5, view.flip, |x, y, _, _| {
+        if !tiles.get(w, x, y).is_some_and(|t| t.kind == 0) {
+            return;
+        }
+        for &id in w.tile_people.at(x as i16, y as i16) {
+            if !w.is_removed(id) && w.obj(id).data.entity().is_some_and(|e| {
+                e.kind >= 0x0F && i32::from(e.pos.x) == x && i32::from(e.pos.y) == y
+            }) {
+                ids.push(id);
+            }
+        }
+    });
+    ids
+}
+
 /// The tile walk of `StreetDraw_collect` 0x5C31B0: `f(x, y, col, row)` for each tile in [`collect`]'s order.
 fn walk(sx: i32, sy: i32, cols: i32, rows: i32, flip: bool, mut f: impl FnMut(i32, i32, i32, i32)) {
     let step = if flip { -1 } else { 1 };

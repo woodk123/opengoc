@@ -35,7 +35,7 @@
 use crate::gfx::{Art, Frame};
 use crate::plan::Marker;
 use crate::session::Session;
-use crate::{click, close_box, pair, release, render, street_balloons, Ui};
+use crate::{click, close_box, pair, release, render_live as render, street_balloons, Ui};
 use formats::GameDir;
 
 // The save -> reload check of the play-script `reload` command. It lives at `src/reload_check.rs` (not only in the

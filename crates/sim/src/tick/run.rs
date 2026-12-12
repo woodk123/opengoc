@@ -274,6 +274,9 @@ pub fn run_tick(w: &mut World, st: &mut TickState) -> TickReport {
     // original calls slot +8 at the deletion itself (tick::vehicle_leave: no vehicle is deleted inside a tick, run 50 a2)
     super::vehicle_leave::apply(w, st);
     crate::car_riders::deliver_out(w, st);
+    // 0x664D22 reads the current speed, including a log notification's
+    // reset to normal speed during the slow half (0x481C20 -> 0x74E470).
+    st.clock.speed = w.game.city.g_16d8.max(1);
     apply_tile_marks(w, st);
     st.clock.end();
     sync_clock(w, st);
@@ -386,6 +389,27 @@ fn slow_half(w: &mut World, st: &mut TickState) {
     if let Some(k) = w.drive_kit.take() {
         st.slot_turns = k.slot_turns;
     }
+}
+
+/// 0x5C2C30 calls 0x5D8160 during street collection in single player
+/// (+0x16E4 = 1, +0x16F0 = 0 at 0x46A940). Visit in tile-list order.
+/// A changed goal is visible to subsequent people in this very frame.
+pub fn street_periodic(w: &mut World, st: &mut TickState, people: &[ObjId]) {
+    let TickState { map, anims, actions, sin, stubs, next_order_id, opts, unsaved, vehicle_anims, markers, .. } = st;
+    let d = TickData { map, anims, actions, sin, vehicle_anims };
+    *next_order_id = w.order_serial;
+    let mut r = PeopleRun { d: &d, stubs, opts: opts.people, next_order_id, g_16f0: false, unsaved, markers };
+    for &id in people {
+        let Some(mut p) = r.load(w, id) else { continue };
+        if let Some((other, addr)) = super::avoid_scan::scan(w, &p) {
+            super::avoid_response::respond(w, &mut p, other, addr);
+            // 0x5D83A4 dispatches slot +0x80 after a hit, even when
+            // the detour helper did not change the queue.
+            super::messages::start_goal(&mut p, w, &mut r);
+            r.store(w, &p);
+        }
+    }
+    w.order_serial = *r.next_order_id;
 }
 
 /// The people part of [`slow_half`] (B6..B19).

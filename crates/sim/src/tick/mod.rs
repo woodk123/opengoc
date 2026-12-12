@@ -15,6 +15,8 @@ use crate::rng::GameRng;
 
 pub mod accountant_orders;
 pub mod actor_message;
+pub(crate) mod avoid_response;
+pub(crate) mod avoid_scan;
 pub mod lawyer_orders;
 pub mod lod;
 pub mod leave_car;

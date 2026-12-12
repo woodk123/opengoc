@@ -651,6 +651,15 @@ fn follow_hud_target(s: &Session, ui: &mut Ui) {
     }
 }
 
+fn render_live(f: &mut Frame, art: &Art, s: &mut Session, ui: &mut Ui, marks: &[Marker]) {
+    if ui.in_street && ui.organiser.is_none() {
+        if let Some(st) = &ui.street {
+            st.prepare_people(s);
+        }
+    }
+    render(f, art, s, ui, marks);
+}
+
 fn render(f: &mut Frame, art: &Art, s: &Session, ui: &mut Ui, marks: &[Marker]) {
     #[cfg(feature = "mods")]
     {
@@ -2015,6 +2024,7 @@ pub(crate) fn open_week_proc(s: &Session, ui: &mut Ui) {
 /// logs, the last-week report) and deletes the police / FBI / mayor objects (game `+0x29C..+0x2A4`). Windows left
 /// open behind the organiser would keep pointers into the freed world, so closing them here is a port choice.
 fn new_world_ui(s: &Session, ui: &mut Ui) {
+    ui.log.new_world(&s.world);
     if let Some(st) = &mut ui.street {
         st.new_world(s);
     }
@@ -3242,6 +3252,7 @@ fn main() {
                 st.toggle_flip(&s);
             }
             st.set_zoom(initial_street_zoom(edition::street_zoom_now()), &art.rgb, (w, h - STRIP), &s);
+            st.prepare_people(&mut s);
             st.render(&mut frame, &art, &s, 0, 0);
             // the mod layer over this view (no-op when no mod is enabled): the owner's headless frame check
             #[cfg(feature = "mods")]
@@ -3660,7 +3671,7 @@ fn main() {
         }
         ui.log.update(&mut s, &art);
         let t_first = Instant::now();
-        render(&mut frame, &art, &s, &mut ui, &marks);
+        render_live(&mut frame, &art, &mut s, &mut ui, &marks);
         // the mod layer's post-frame draw hook (headless snapshot path; a no-op when no mod is enabled)
         #[cfg(feature = "mods")]
         {
@@ -4421,7 +4432,7 @@ fn main() {
             if p.want_speed && ui.week_proc.is_none() && !s.processing_due {
                 p.want_speed = false;
                 // the message log's four "do not slow the time" filters on (msglog.rs), so a message does not end full speed
-                ui.log.filter = [true; 4];
+                ui.log.suppress_slowdowns(&mut s.world);
                 ui.clock.step(&mut s, 4);
                 ui.clock.step(&mut s, clock::SPEEDS.iter().position(|&v| v >= p.speed).unwrap_or(4) as i32 - 4);
             }
@@ -4429,7 +4440,6 @@ fn main() {
         }
         // simulation (the sim thread 0x729D90 -> 0x729DD0, started by App_start_game 0x72BA90): below speed 10 one
         // Game_tick per 30 ms; at speed 10 ("full speed") Game_tick back to back for 400 ms, then a 5-ms sleep
-        let alerts_before = msglog::local_alerts(&s);
         let can_tick = |ui: &Ui, s: &Session| !ui.paused && ui.organiser.is_none() && ui.picking.is_none() && ui.week_proc.is_none() && !s.processing_due && s.week_box.is_none();
         let now = Instant::now();
         // Fan large city (run 82 f, `sim::tick::lod`): the residents around the street view's centre tick every slow tick
@@ -4444,19 +4454,12 @@ fn main() {
             }
             // Week_end 0x65FA00 closes the person popups first (`Popups_close_all` 0x753150 on the current layer)
             if can_tick(&ui, &s) && s.tick_with(|w| ui.persons.close_all(w)) {
+                ui.log.week_clear();
                 ui.message = "Weekly turn done".into();
                 // the gang's weekly turn frees the selection +0x2DC (gang_week.md)
                 ui.orders.clear(&mut s.world);
                 ui.orders.col.close();
                 marks = plan::markers(&s.world);
-            }
-            // a message that slows the time (below) ends full speed at once: the rest of the burst runs at speed 1
-            // as the original's (0x481C20 resets the speed inside the tick); the beep itself stays for the sound
-            if burst && s.world.message_log.beep {
-                let now_alerts = msglog::local_alerts(&s);
-                if (0..4).any(|k| now_alerts[k] && !alerts_before[k] && !ui.log.filter[k]) {
-                    ui.clock.step(&mut s, -4);
-                }
             }
         }
         if burst {
@@ -4464,15 +4467,9 @@ fn main() {
         }
         // 0x481C20: each message added to the local log restarts its button's 5-s blink (msglog.rs)
         ui.log.note_added(&s, started.elapsed().as_millis() as u64);
-        // 0x481C20: the beep and the clock reset 0x74E470 only for a list whose filter `+0x8C + list` is off
-        // (msglog.rs): the lists flagged by these ticks
+        // 0x481C20 already applied the filter and changed speed inside the tick.
         if s.world.message_log.beep {
-            let now_alerts = msglog::local_alerts(&s);
-            if (0..4).any(|k| now_alerts[k] && !alerts_before[k] && !ui.log.filter[k]) {
-                ui.clock.step(&mut s, -4);
-            } else {
-                s.world.message_log.beep = false;
-            }
+            ui.clock.sync(&s);
         }
         // a weekly turn that ended the game: program state 11 (gameover.rs)
         if let Some(o) = s.game_over {
@@ -4528,7 +4525,7 @@ fn main() {
         if let Some(p) = &mut perf {
             p.mark(1);
         }
-        render(&mut frame, &art, &s, &mut ui, &marks);
+        render_live(&mut frame, &art, &mut s, &mut ui, &marks);
         // the mod layer's post-frame draw hook (compiled out without the `mods` feature; a no-op when no
         // mod is enabled and the manager screen is closed)
         #[cfg(feature = "mods")]

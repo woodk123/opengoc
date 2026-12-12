@@ -11,10 +11,10 @@ Code: `sim::message_log` (state in `World::message_log`, not saved), front end `
   The name is `first "nick" last` for the hood types 0x1A..0x1F (0x712D30), `first last` otherwise.
   - 0x480360 kind 0 the under-attack line at his own position; 0x480700 kind 2 the fight-on line at the other's
     position; 0x481000 kind 7 "I've just seen <name> moving round here!" (+ trailing `\n`) at the seen person's position.
-- `MessageLog_add` 0x481C20: the duplicate filter 0x481E20 (same kind, kind 0 also the same text, kind 7 compares an
-  always-empty 4th line; kind 1 and 3..6, 8.. are never filtered): an older message of the same kind within
+- `MessageLog_add` 0x481C20: the duplicate filter 0x481E20 (same kind, kind 0 also the same text, kind 7 compares the
+  fourth line after its first byte, which for a gang member contains the ink and quoted name, kind 1 and 3..6, 8.. are never filtered): an older message of the same kind within
   `Pos_distance < 1000` (sub-units, ~10 tiles) drops the new one, a farther one is replaced (the new one takes its number);
-  then a list of more than 9 loses its oldest. Local player's log, unmuted, list had no alert: beep 0x6ABA50 + flash 0x74E470.
+  then a list of more than 9 loses its oldest. Every accepted local message on an unmuted, unfiltered list requests a beep (0x6ABA50) and resets speed (0x74E470), even with an unread alert.
   Weekly: 0x482450 clears all four lists and their alerts (run 50 d, full decompile) and sets muted for every log but the local one.
 - Callers wired (all in `sim::tick`): Gangster_answer_gang 0x4CA9D0 (kind 2), Hood_add_seen 0x6F66E0 (kind 2 and 7),
   Hood_search_tile 0x6F6EB0 (7), Gangster 0x4CA5E0 "gang spotted" (7), Hood_on_message / 0x4C9A60 (kind 0).
@@ -31,7 +31,7 @@ Earliest / Previous / Next / Most Recent, View Event (the main view to the messa
 deletes it), the counter "%d / %d", the strip 0x52 with the list filters `+0x8C + k` (0x482B80; the message
 buttons show state 2 while on) and the gang filters `+0x92 + j`; the update 0x69B4B0 clears the shown list's
 new-message flag and copies the list again. The list filter gates `MessageLog_add`'s beep and clock reset (0x74E470,
-a no-longer-slows-accelerated-time tooltip); the front end applies it to the sim's `beep` (main.rs). The override button 0x19C
+a no-longer-slows-accelerated-time tooltip); the simulation applies it inside the tick before the clock advances (0x664D22). The override button 0x19C
 toggles `+0xA4` and muted `+0x90` (0x482930). Ctrl+F5..F8: the newest message's place (0x482960).
 Run 32 H: the gang filters `+0x92 + j` are the makers' gate in the sim (`MessageLogs::wanted`: the colour of the
 person's gang, game `+0x214`, for the "seen" maker 0x481000 the seen person's; `+0x96` / `+0x97` for the police / F.B.I.
