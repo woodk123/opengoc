@@ -6,7 +6,7 @@
 /// A court case record (12 bytes, ctor 0x484500).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CourtCase {
-    /// `+0`: 0 = waiting, 1 = trial, 2 = `TODO`, 3 = closed.
+    /// `+0`: 0 = waiting, 1 = trial, 2 = squealed, 3 = closed.
     pub state: u8,
     /// `+1`: weeks left in the current state (4 at creation).
     pub weeks: u8,
@@ -211,6 +211,24 @@ fn accused(w: &World, p: ObjId) -> Accused {
     }
 }
 
+/// 0x485030 checks each member immediately before 0x6D87A0. Sacking an
+/// earlier defendant can lower the loyalty of others in the same gang.
+fn check_prosecution(w: &mut World, p: ObjId, ev: &TrialEvent, c: &trial::CourtConsts) {
+    let member = accused(w, p);
+    let (Some(g), Some(f)) = (member.gang, w.lists.t22) else { return };
+    if !trial::prosecutes(ev.kind, ev.judge_strictness, member.loyalty, c) {
+        return;
+    }
+    let ObjData::T22(t) = &mut w.obj_mut(f).data else { return };
+    let o = 8 * usize::from(g);
+    if let Some(slot) = t.f_170.get_mut(o..o + 8) {
+        if i32::from_le_bytes(slot[4..].try_into().unwrap()) < ev.weight {
+            slot[0] = ev.kind; // The three padding bytes are untouched.
+            slot[4..].copy_from_slice(&ev.weight.to_le_bytes());
+        }
+    }
+}
+
 /// `+0x84` of a hood-based person.
 pub fn hood_flags_mut(d: &mut ObjData) -> Option<&mut u32> {
     use ObjData::*;
@@ -349,6 +367,7 @@ pub fn court_cases_week_opts(w: &mut World, fix_gl1: bool, fix_gl2: bool, fix_gl
                     // Gang_remove_member 0x6D87A0 (arrest bit already cleared, so 0x668AD0 is not reached), then
                     // the person's gang bits +0x84 & 0x1F are put back (0x485030 keeps them for the jail).
                     if let Some(g) = one(w, p, "+0x74") {
+                        check_prosecution(w, p, &te, &consts);
                         let bits = w.obj(p).data.hood_base().map_or(0xF, |h| h.flags & 0x1F);
                         let before = w.lists.mixed_a.clone();
                         if crate::actions::sack(w, g, p) {
@@ -375,22 +394,6 @@ pub fn court_cases_week_opts(w: &mut World, fix_gl1: bool, fix_gl2: bool, fix_gl
                     w.lists.mixed_a.retain(|&x| x != p);
                     if !w.lists.mixed_b.contains(&p) {
                         w.lists.mixed_b.push(p);
-                    }
-                }
-                if let (Some(f), false) = (w.lists.t22, conv.prosecutions.is_empty()) {
-                    if let ObjData::T22(t) = &mut w.obj_mut(f).data {
-                        for &(g, kind, weight) in &conv.prosecutions {
-                            let o = 8 * usize::from(g);
-                            if o + 8 > t.f_170.len() {
-                                continue;
-                            }
-                            let cur = i32::from_le_bytes(t.f_170[o + 4..o + 8].try_into().unwrap());
-                            if cur < weight {
-                                // 0x485030 writes the type as a byte (`+0x171..+0x173` keep their bytes).
-                                t.f_170[o] = kind;
-                                t.f_170[o + 4..o + 8].copy_from_slice(&weight.to_le_bytes());
-                            }
-                        }
                     }
                 }
                 for &i in &conv.bosses {
@@ -521,6 +524,66 @@ fn next_case_after_removal(k: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// 0x485030 calls 0x6D87A0 between defendants. The latter can lower the next
+    /// member's loyalty, changing the FBI referral even within a single verdict.
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn conviction_tests_loyalty_after_the_previous_sacking() {
+        use crate::world::Class;
+        use formats::save::objects::person::CrimeEvent;
+
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut base = World::from_save(save, tables);
+        let boss = base.gangs[0].boss;
+        let fbi = base.lists.t22.unwrap();
+        let judge = base.lists.t16[0];
+        let ObjData::T16(t) = &mut base.obj_mut(judge).data else { unreachable!() };
+        t.f_70 = 160;
+        let ObjData::T22(t) = &mut base.obj_mut(fbi).data else { unreachable!() };
+        t.f_170[..8].fill(0);
+        let id = base.event_counter;
+        let ev = CrimeEvent {
+            pos: base.obj(boss).data.entity().unwrap().pos.clone(), crime_type: 0x2e, event_id: id,
+            bits_14a: 5, bits_14b: 0, bits_14c: 0, evidence: 255, weeks_left: 4, owner: 1, f_07: 0, room: 0,
+        };
+        let e = base.add_object(Class::CrimeEvent, ObjData::CrimeEvent(Box::new(ev)), Some((fbi, "events")));
+        set_link(&mut base, e, "+0x34", Some(judge));
+        let jurors: Vec<_> = base.objects.iter().enumerate().filter(|(_, o)| o.class == Class::Civilian)
+            .take(12).map(|(i, _)| ObjId(i as u32)).collect();
+        assert_eq!(jurors.len(), 12);
+        for (i, j) in jurors.into_iter().enumerate() {
+            base.obj_mut(e).links.push(Link { field: "+0x3C", at: [i as u32, 0, 0], target: Ref::To(j) });
+        }
+        let template = base.objects.iter().find(|o| o.class == Class::Hood).unwrap().data.clone();
+        let perps = [0, 1].map(|i| {
+            let mut data = template.clone();
+            data.actor_mut().unwrap().game_id = base.new_game_id();
+            let p = base.add_object(Class::Hood, data, Some((boss, "hoods_a")));
+            set_link(&mut base, p, "+0x74", Some(boss));
+            base.obj_mut(e).links.push(Link { field: "+0x10", at: [i, 0, 0], target: Ref::To(p) });
+            p
+        });
+        base.game.chunk16.push(Chunk16Entry { b: [1, 1, 0, 0], b8: 0, v4: id });
+        for fixed in [false, true] {
+            for (penalty, loyalty, referral) in [(false, 60, false), (true, 62, false), (true, 60, true)] {
+                let mut w = base.clone();
+                for (i, p) in perps.into_iter().enumerate() {
+                    let h = crate::actions::hb_mut(&mut w.obj_mut(p).data).unwrap();
+                    h.flags = 0xc0 | if penalty && i == 0 { 0x200000 } else { 0 };
+                    h.loyalty = if i == 0 { 180 } else { loyalty };
+                }
+                let result = court_cases_week_opts(&mut w, fixed, fixed, fixed);
+                assert_eq!((result.convicted, result.left_gang), (2, 2));
+                assert_eq!(w.obj(perps[1]).data.hood_base().unwrap().loyalty, loyalty - 2 * u8::from(penalty));
+                let ObjData::T22(t) = &w.obj(fbi).data else { unreachable!() };
+                let weight = i32::from_le_bytes(t.f_170[4..8].try_into().unwrap());
+                assert_eq!((t.f_170[0], weight), if referral { (0x2e, 255) } else { (0, 0) });
+            }
+        }
+    }
+
     /// GL3's original jailed lieutenant cannot be read by the mixed-hood loader. The game defaults enable
     /// fix_gl3; that mode must jail the released plain-hood copy and produce a reloadable save instead.
     #[test]
@@ -544,8 +607,14 @@ mod tests {
         let Some((mut base, raw, lt, police, jurors)) = fixture else { return };
         let game_id = base.obj(lt).game_id.unwrap();
         *hood_flags_mut(&mut base.obj_mut(lt).data).unwrap() |= 0x80;
-        let id = base.event_counter;
-        base.event_counter = base.event_counter.wrapping_add(1);
+        // After loading, the counter is the number of events. An existing
+        // police event can already have that ID and win the first-match
+        // lookup at 0x5785E0. Give this synthetic trial an unambiguous ID.
+        let mut id = base.event_counter;
+        while find_event(&base, true, id).is_some() || has_case(&base, id) {
+            id = id.wrapping_add(1);
+        }
+        base.event_counter = id.wrapping_add(1);
         let ev = CrimeEvent { pos: base.obj(lt).data.entity().unwrap().pos.clone(), crime_type: 17,
             event_id: id, bits_14a: 5, bits_14b: 0, bits_14c: 0, evidence: 255, weeks_left: 4,
             owner: 0, f_07: 0, room: 0 };
@@ -556,6 +625,7 @@ mod tests {
             base.obj_mut(e).links.push(crate::world::Link { field: "+0x3C", at: [i as u32,0,0], target: Ref::To(j) });
         }
         base.game.chunk16.push(formats::save::misc::Chunk16Entry { b: [1,1,1,255], b8: 0, v4: id });
+        assert_eq!(case_event(&base, base.game.chunk16.len() - 1), Some(e));
         for fixed in [false,true] {
             let mut w = base.clone();
             let result = court_cases_week_opts(&mut w,false,false,fixed);

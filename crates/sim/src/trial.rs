@@ -112,7 +112,8 @@ pub fn verdict(v: &VerdictIn, judges: &[Judge], c: &CourtConsts, rng: &mut GameR
             None => return (NO_VERDICT, None),
         },
     };
-    let case = i32::from(hostility(&judge.hostility, g)) + i32::from(judge.strictness) + 2 * (v.weight + avg);
+    let bias = i32::from(hostility(&judge.hostility, g)) + i32::from(judge.strictness);
+    let case = v.weight.wrapping_add(avg).wrapping_mul(2).wrapping_add(bias);
     let l = match v.lawyer {
         Some(s) => i32::from(s),
         None => rng.below(40) + 80,
@@ -229,16 +230,19 @@ pub struct Convictions {
     pub bosses: Vec<usize>,
 }
 
+pub(crate) fn prosecutes(kind: u8, strictness: Option<u8>, loyalty: u8, c: &CourtConsts) -> bool {
+    fbi_crime(kind) && strictness.is_some_and(|s| i32::from(loyalty) + c.loyalty_add < i32::from(s))
+}
+
 /// The conviction step for the people of `ev` (also clears their arrest bits).
+/// This isolated model uses the supplied loyalties. The World adapter rechecks
+/// prosecution when each member is removed, since removal can change loyalty.
 pub fn convict(ev: &mut TrialEvent, c: &CourtConsts) -> Convictions {
     let mut out = Convictions::default();
-    let fbi = fbi_crime(ev.kind);
     for (i, p) in ev.people.iter_mut().enumerate() {
         if let Some(g) = p.gang {
-            if let (true, Some(s)) = (fbi, ev.judge_strictness) {
-                if i32::from(p.loyalty) + c.loyalty_add < i32::from(s) {
-                    out.prosecutions.push((g, ev.kind, ev.weight));
-                }
+            if prosecutes(ev.kind, ev.judge_strictness, p.loyalty, c) {
+                out.prosecutions.push((g, ev.kind, ev.weight));
             }
             p.arrested = false;
             out.jailed.push(i);
@@ -344,6 +348,29 @@ mod tests {
 
     fn judge(h: [u8; 4], s: u8, cases: [i32; 4]) -> Judge {
         Judge { hostility: w8(h), strictness: s, cases: std::array::from_fn(|g| if g < 4 { cases[g] } else { 0 }) }
+    }
+
+    #[test]
+    fn verdict_full_width_evidence() {
+        // 0x484670 wraps the evidence sum, doubling and final addition.
+        let jury = [w8([0, 15, 0, 0])];
+        for weight in [i32::MAX, 0x40000000, 0x3ffffff0] {
+            let input = VerdictIn {
+                found: true,
+                event_state: 5,
+                accused_gang: Some(1),
+                jury: &jury,
+                judge: Some(judge([0, 8, 0, 0], 50, [0; 4])),
+                weight,
+                lawyer: None,
+            };
+            let mut rng = GameRng::new(42);
+            assert_eq!(verdict(&input, &[], &COURT_CONSTS, &mut rng), (ACQUITTED, None));
+            let mut reference = GameRng::new(42);
+            reference.next();
+            reference.next();
+            assert_eq!(rng, reference);
+        }
     }
 
     /// Golden values: the original 0x484670 run in the emulator (EmuTrace) on a fabricated case, event, jurors,
