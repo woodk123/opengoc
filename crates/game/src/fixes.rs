@@ -29,7 +29,7 @@ pub const SWITCHES: &[&str] = &[
     "GU10", "GU12", "GY1", "GA9", "GX9", "GX10", "GX11", "GL5", "GX12", "NC1", "NC2", "GW10",
     "GU13", "GU14", "GX13", "GU15", "GU16", "GU18", "GU19", "GU20", "GL6", "GP8", "GW12", "GU22",
     "GU23", "GU24", "GU25", "GU27", "GU28", "GZ3", "GA11", "GA13", "GB4", "GB7", "GB8", "GW6",
-    "GM2", "GK1", "GX1", "GQ10", "GQ4",
+    "GM2", "GK1", "GX1", "GQ10", "GQ4", "GT2",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -175,6 +175,7 @@ impl FixSet {
     pub fn tick_options(&self) -> TickOptions {
         let mut o = TickOptions::default();
         o.fix_gc1 = self.has("GC1");
+        o.fix_gt2 = self.has("GT2");
         o.people.fix_gk1 = self.has("GK1");
         o.people.fix_gs1 = self.has("GS1");
         o.people.fix_gt1 = self.has("GT1");
@@ -376,6 +377,33 @@ mod tests {
                 .fix_gy1
                 && !FixSet::original().tick_options().people.fix_gy1
         );
+    }
+
+    #[test]
+    #[ignore = "requires the installed scenario and tables"]
+    fn week_crossing_the_32_bit_clock_boundary_obeys_gt2() {
+        let g = formats::GameDir::locate(&[]).unwrap();
+        let save = formats::save::parse(&g.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut world = sim::world::World::from_save(save, formats::tables::Tables::load(&g).unwrap());
+        let mut tick = sim::tick::TickState::new(&world);
+        let start = u32::MAX - 99;
+        for (args, ends) in [
+            (a(&["game", "--original-bugs"]), false),
+            (a(&["game"]), true),
+            (a(&["game", "--keep-bug", "GT2"]), false),
+            (a(&["game", "--original-bugs", "--fix-bug", "GT2"]), true),
+        ] {
+            tick.opts = FixSet::for_game(&args, None).tick_options();
+            for (elapsed, expected) in [(300, false), (719_939, false), (719_940, ends)] {
+                let time = start.wrapping_add(elapsed);
+                tick.clock = sim::tick::Clock::new(time, start, 720_000, 10);
+                world.game.city.g_16d8 = 10;
+                world.game.city.g_16dc = time;
+                world.game.city.g_944 = start;
+                let r = sim::tick::run_tick(&mut world, &mut tick);
+                assert_eq!(r.end_of_week, expected, "{args:?}, elapsed {elapsed}");
+            }
+        }
     }
 
     #[test]

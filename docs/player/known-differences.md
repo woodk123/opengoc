@@ -64,6 +64,7 @@ Every implemented bug-fix switch is enabled by default. Use `--original-bugs` (o
 | AI and business accounting | `OD1` | Credit the gang with the takings actually transferred from a completed order. |
 | People and street behavior | `GS1` | Correct the scan-goal timing test. |
 | People and street behavior | `GT1` | Update the affected gang hoods in the life-state check. |
+| People and street behavior | `GT2` | Let the week end if the game clock wraps past its maximum value while the streets are running. |
 | People and street behavior | `GB2` | Stop adding seen people when the four-entry list is full. |
 | People and street behavior | `GB3` | Decrement sightings for the hood's gang, not gang 0. |
 | People and street behavior | `GO5` | Look up the witness, so an intimidation order can affect the crime event. |

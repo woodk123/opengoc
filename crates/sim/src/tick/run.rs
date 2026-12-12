@@ -27,6 +27,8 @@ pub struct TickOptions {
     pub people: PeopleOptions,
     /// Fix of BUGS.md GC1: check each neighboring impact tile once.
     pub fix_gc1: bool,
+    /// GT2: let a week finish when the 32-bit clock wraps.
+    pub fix_gt2: bool,
 }
 
 /// Frame counts of the vehicle sprite table (game `+0x940`, `VehicleAndStreetFurnitureSprites*.dat`): sprite type
@@ -275,7 +277,7 @@ pub fn run_tick(w: &mut World, st: &mut TickState) -> TickReport {
     super::vehicle_leave::apply(w, st);
     crate::car_riders::deliver_out(w, st);
     apply_tile_marks(w, st);
-    st.clock.end();
+    st.clock.end_with_rollover(st.opts.fix_gt2);
     sync_clock(w, st);
     w.order_serial = st.next_order_id;
     TickReport { ran: true, slow: plan.slow, end_of_week: st.clock.end_of_week }

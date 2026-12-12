@@ -162,9 +162,16 @@ impl Clock {
     /// End of `Game_tick` (0x664CDF..0x664D40): flips the slow-phase flag, sets the end-of-week flag when less than
     /// 60 time units of the week remain, advances the clock by `speed * 30` and the tick byte by one.
     pub fn end(&mut self) {
+        self.end_with_rollover(false);
+    }
+
+    fn end_with_rollover(&mut self, fix_gt2: bool) {
         self.slow_phase = !self.slow_phase;
-        // unsigned compares, as in the original (`JBE` / `JA`)
-        if self.time > self.week_start && self.time - self.week_start >= self.week_length.wrapping_sub(60) {
+        // 0x664D03 skips the deadline check when the unsigned clock is
+        // below its start. GT2 keeps elapsed time across a single wrap.
+        let elapsed = self.time.wrapping_sub(self.week_start);
+        let advanced = if fix_gt2 { elapsed != 0 } else { self.time > self.week_start };
+        if advanced && elapsed >= self.week_length.wrapping_sub(60) {
             self.end_of_week = true;
         }
         self.time = self.time.wrapping_add(u32::from(self.speed) * TIME_PER_TICK_AND_SPEED);
