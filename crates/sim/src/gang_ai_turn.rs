@@ -23,7 +23,7 @@ pub struct AiPeople {
     pub lieutenants: u32,
     /// Candidates released at the end of the turn (step 9).
     pub released: u32,
-    /// Branches met that are not reproduced (re-hire of a candidate with a gang, lieutenant from a squad).
+    /// Branches met that are not reproduced (no available hood, duplicate lieutenant).
     pub not_done: Vec<&'static str>,
 }
 
@@ -206,7 +206,14 @@ pub fn ai_hire(w: &mut World, g: ObjId, gi: u8, opponents: Opponents, out: &mut 
             let Some(lt) = actions::make_lieutenant(w, c) else { break };
             actions::attach(w, lt, g, "t1f_b");
             out.lieutenants += 1;
+        } else if w.obj(g).child_list("t1f_a").iter().all(|&lt| w.obj(lt).child_list("hoods_a").is_empty()) {
+            // 0x6D7A39: no +0x1A0 squad supplied a hood. Move the first
+            // existing lieutenant to +0x11C, without creating a new one.
+            let first = w.obj(g).child_list("t1f_a")[0];
+            actions::attach(w, first, g, "t1f_b");
         } else {
+            // 0x6D79C1 passes the old lieutenant, not the new one, to
+            // +0x11C. World cannot give one lieutenant two owners.
             out.not_done.push("Gang_ai_hire: lieutenant from a +0xFC squad (no pool hood)");
             break;
         }
@@ -254,7 +261,7 @@ pub fn release_candidates(w: &mut World, g: ObjId) -> u32 {
 // The goal tree on the World (GangTree_turn 0x677DE0)
 
 use crate::gang_ai_tree::{expand, make_child, make_child_keep, subtree_has, GoalNode, GoalTree, Handlers};
-use formats::save::objects::person::{TreeNode, TreeNodeHead};
+use formats::save::objects::person::{TreeNode, TreeNodeHead, TreePriority};
 
 /// The saved tree node (`0x674960`) as a [`GoalNode`].
 pub fn goal_node(n: &TreeNode) -> GoalNode {
@@ -262,7 +269,7 @@ pub fn goal_node(n: &TreeNode) -> GoalNode {
         kind: n.head.f_04 as u8,
         data: n.head.f_08,
         id: n.head.f_1c,
-        priority: n.head.f_40 as i8,
+        priority: n.head.f_40.0,
         expanded: n.head.f_44 != 0,
         rerun: n.head.f_46 != 0,
         children: n.children.iter().map(goal_node).collect(),
@@ -306,7 +313,7 @@ pub fn tree_node(n: &GoalNode) -> TreeNode {
             f_04: u32::from(n.kind),
             f_44: u8::from(n.expanded),
             f_46: u8::from(n.rerun),
-            f_40: n.priority as u8,
+            f_40: TreePriority(n.priority),
             f_08: n.data,
         },
         children: n.children.iter().map(tree_node).collect(),
@@ -350,11 +357,8 @@ fn blocks(w: &World, gi: usize) -> i32 {
     crate::week::territory_grid(crate::week::gang_data(w, gi)).data.iter().map(|b| b.count_ones() as i32).sum()
 }
 
-/// The handlers on the World. Ported: Win Game (49), Become Sole Gang Leader (25), Make me Strong (22), Make them
-/// Weak (23), Gain Money (1), Expand Territory (14), Buy weapons (45), Consolidate Territory (24), Extort (15),
-/// Officials (31), FBI (32) (`crate::gang_ai_officials`), PoliceChief (38), Court Cases (34), Attack Enemy (26)
-/// (`crate::gang_ai_handlers2`). Every other handler is not run: the node is kept (result 1) and its type recorded in `unported`
-/// (`TODO`: the handlers that need map searches, orders and money).
+/// Goal handlers on the World. See `run_handler_inner` for the dispatch and
+/// the unsupported branches which keep the node and record its type.
 pub struct WorldHandlers<'a> {
     pub w: &'a mut World,
     pub gi: usize,
@@ -443,10 +447,14 @@ impl WorldHandlers<'_> {
             22 => self.make_me_strong(tree, node),
             23 => self.make_them_weak(tree, node),
             1 => self.gain_money(tree, node),
+            2 | 16 | 17 => crate::gang_ai_business_goals::run(self, tree, node),
+            27 | 28 => crate::gang_ai_rival_goals::run(self, tree, node),
             14 => self.expand_territory(tree, node),
             45 => self.buy_weapons(tree, node),
             24 => self.consolidate(node),
             15 => self.extort(node),
+            47 => crate::gang_ai_known::run(self, tree, node),
+            48 => self.take_over_protection(node),
             31 => {
                 let inp = crate::gang_ai_officials::officials_input(self.w, self.gi);
                 crate::gang_ai_officials::officials(tree, node, &inp, self)
@@ -549,13 +557,17 @@ impl WorldHandlers<'_> {
             37 => self.donate(tree, node),
             53 => self.recruit_accountant(node),
             50 => crate::gang_ai_handlers9::elections(tree, node, self),
+            51 | 52 => crate::gang_ai_election_goals::run(self, tree, node),
             3 => self.buy_legal_node(tree, node),
             6 => self.set_up_illegal_node(tree, node),
             43 => self.new_hq_node(tree, node),
             59 => crate::gang_ai_handlers9::stop_winner_world(self, tree, node),
             41 => crate::gang_ai_handlers9::assets_world(self, tree, node),
             7 | 8 | 13 | 18 | 19 | 21 => crate::gang_ai_protection::run(self, tree, node),
-            0 | 4 | 5 | 9 | 10 | 20 => 0,
+            // 0x6773F0: cases without a handler and handlers that always
+            // return zero. A loaded tree can contain these even if this
+            // planner never creates them. Failure triggers parent replanning.
+            0 | 4 | 5 | 9 | 10 | 11 | 20 | 33 | 35 | 42 | 44 => 0,
             k => {
                 self.unported.push(k);
                 1
@@ -653,7 +665,7 @@ impl WorldHandlers<'_> {
         for (u, prio) in crate::gang_ai::make_them_weak_targets_with(self.gi, stance, power, &alive, &has, self.fixes.ga3) {
             let init = move |n: &mut GoalNode| {
                 n.data[0] = u as u8;
-                n.priority = prio as i8;
+                n.priority = prio;
             };
             let r = make_child(tree, node, 26, &init, self);
             any |= r == 1 || r == 2;
@@ -824,8 +836,7 @@ pub struct TreeTurn {
 }
 
 /// `GangTree_turn` 0x677DE0 for gang `gi`: tree bytes `+0x49` / `+0x4A` (the law / accountant office search flags,
-/// presence slots 61 / 62 — outside the 61 saved bytes, so not kept here) cleared, the root expanded. Orders are
-/// not produced yet (the order-making handlers are not ported).
+/// presence slots 61 / 62 — outside the 61 saved bytes, so not kept here) cleared, the root expanded.
 pub fn tree_turn(w: &mut World, gi: usize) -> TreeTurn {
     tree_turn_with(w, gi, AiPlanFixes::default())
 }
@@ -1231,11 +1242,30 @@ impl WorldHandlers<'_> {
         1
     }
 
+    /// 0x73C020 uses the chosen gang's territory (+0x54C), not our intel.
+    /// A valid target with an empty grid still completes the goal.
+    fn take_over_protection(&mut self, node: &GoalNode) -> u8 {
+        let me = crate::week::gang_data(self.w, self.gi);
+        let present = [true; crate::gang_slots::MAX_GANGS];
+        let Some(target) = crate::gang_ai_goals::take_over_target(
+            self.gi, &me.stance.bytes(), &crate::week::gang_hostility(me), &present[..self.w.gangs.len()],
+        ) else { return 0 };
+        let mut tiles = self.w.rule_size().tile_grid();
+        crate::plans::gscale(&mut tiles, crate::week::territory_grid(crate::week::gang_data(self.w, target)));
+        let kind = crate::gang_ai_extort::EXTORT;
+        let orders = crate::gang_ai_handlers7::block_orders_world(self.w, self.gi, kind, tiles);
+        self.push_block_orders(orders, |area| AiOrder {
+            node: node.id as i32, kind, men: 1, bonus: node.priority,
+            pos: crate::path::NONE, area: Some(area), serial: [0; 2],
+        });
+        2
+    }
+
     /// `GangPlan_new_order` 0x6751F0: a new order of `kind` for `node`, manpower from `crime.txt`, appended to the
     /// planning list.
-    fn new_order(&mut self, node: &GoalNode, kind: u8) -> usize {
+    pub(crate) fn new_order(&mut self, node: &GoalNode, kind: u8) -> usize {
         let men = self.w.tables.crimes.get(usize::from(kind)).map_or(0, |c| c.manpower as u8);
-        self.push_order(AiOrder { node: node.id as i32, kind, men, bonus: i32::from(node.priority), pos: crate::path::NONE, area: None, serial: [0; 2] })
+        self.push_order(AiOrder { node: node.id as i32, kind, men, bonus: node.priority, pos: crate::path::NONE, area: None, serial: [0; 2] })
     }
 
     /// `GangPlan_new_order` 0x6751F0 made `o` (one order serial for `+0x08` / `+0x0A`); appended to the planning list.
@@ -1976,6 +2006,192 @@ fn set_business_card(card: &mut crate::plans::world::OrderCard, business: &crate
     card.f_48 = business.mode;
     card.f_49 = business.ty;
     card.pos_4a = business.second.map_or(crate::path::NONE, |(x, y)| Pos { x: x as i16, y: y as i16, ..crate::path::NONE });
+}
+
+#[cfg(test)]
+mod hire_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn empty_pool_reassigns_first_lieutenant_if_no_squad_has_a_hood() {
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = World::from_save(save, tables);
+        let gi = 1;
+        let g = w.gangs[gi].boss;
+        for field in ["hoods_a", "t1f_a", "t1f_b", "any"] {
+            for id in w.obj(g).child_list(field).to_vec() {
+                actions::detach(&mut w, id);
+            }
+        }
+        let hoods: Vec<_> = w.list(GameList::Hoods).iter().copied()
+            .filter(|&id| w.obj(id).class == Class::Hood).take(2).collect();
+        assert_eq!(hoods.len(), 2);
+        let mut leaders = vec![];
+        for h in hoods {
+            let lt = actions::make_lieutenant(&mut w, h).unwrap();
+            actions::attach(&mut w, lt, g, "t1f_a");
+            leaders.push(lt);
+        }
+        let mut out = AiPeople::default();
+        let before = w.rng;
+        ai_hire(&mut w, g, gi as u8, Opponents::Normal, &mut out);
+        assert_eq!(w.obj(g).child_list("t1f_a"), &leaders[1..]);
+        assert_eq!(w.obj(g).child_list("t1f_b"), &leaders[..1]);
+        assert_eq!(w.obj(leaders[0]).owner, Some((g, "t1f_b")));
+        assert_eq!(w.rng, before);
+        assert_eq!(out, AiPeople::default());
+    }
+}
+
+#[cfg(test)]
+mod goal_dispatch_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn protection_takeover_uses_the_most_hostile_non_peace_target() {
+        for fixed in [false, true] {
+            let (mut w, _) = scene_world();
+            let mut t = goal_tree(&w, 1);
+            t.set_root(48);
+            t.root.as_mut().unwrap().priority = 9;
+            store_goal_tree(&mut w, 1, &t);
+            let fixes = AiPlanFixes { ga12: fixed, ga14: fixed, ..Default::default() };
+            let me = crate::week::gang_data_mut(&mut w, 1);
+            for slot in 0..4 { me.stance[slot] = 1; }
+            me.base.base.base.base.hostility[0] = 100;
+            me.base.base.base.base.hostility[2] = 200;
+            for i in [0, 2] {
+                let rival = crate::week::gang_data_mut(&mut w, i);
+                rival.grid_b.data.fill(0);
+            }
+            crate::plans::gset(&mut crate::week::gang_data_mut(&mut w, 0).grid_b, 0, 0);
+            let before = w.rng;
+            let peace = tree_turn_with(&mut w, 1, fixes);
+            assert_eq!(peace.result, 0);
+            assert!(peace.orders.is_empty() && peace.unported.is_empty());
+            crate::week::gang_data_mut(&mut w, 1).stance[0] = 3;
+            let first = tree_turn_with(&mut w, 1, fixes);
+            assert_eq!(first.result, 2);
+            assert!(!first.orders.is_empty());
+            for order in first.orders {
+                assert_eq!((order.kind, order.men, order.bonus), (18, 1, 9));
+                let area = order.area.unwrap();
+                assert_eq!((area.w, area.h), (200, 160));
+            }
+            // The more hostile rival has no territory. The goal succeeds
+            // without falling through to the other rival's occupied block.
+            crate::week::gang_data_mut(&mut w, 1).stance[2] = 4;
+            let empty = tree_turn_with(&mut w, 1, fixes);
+            assert_eq!(empty.result, 2);
+            assert!(empty.orders.is_empty() && empty.unported.is_empty());
+            assert_eq!(w.rng, before);
+        }
+    }
+
+    #[test]
+    fn live_goal_priority_survives_world_storage_beyond_a_signed_byte() {
+        let mut n = GoalNode { kind: 54, ..Default::default() };
+        for step in 1..=130 {
+            n.priority = n.priority.wrapping_sub(1);
+            n = goal_node(&tree_node(&n));
+            assert_eq!(n.priority, -step);
+        }
+    }
+
+    // 0x73C200 decrements the dword on every run. Only a file round trip
+    // (0x674BA0 / 0x674960) turns -1 into 255 before the next decrement.
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn robbery_priority_differs_after_a_reload() {
+        use crate::gang_ai_plan::{group_jobs_with, PlanOrder};
+        use crate::gang_intel::IntelRecord;
+
+        for corrected in [false, true] {
+            let fixes = AiPlanFixes { ga16: corrected, ga23: corrected, ga12: corrected, ..Default::default() };
+            let (mut w, raw) = scene_world();
+            // Own every block so the candidate scan adds no more orders.
+            crate::week::gang_data_mut(&mut w, 1).grid_b.data.fill(0xff);
+            let mut t = goal_tree(&w, 1);
+            t.set_root(54);
+            store_goal_tree(&mut w, 1, &t);
+            let check = |world: &mut World, expected: i32| {
+                // Two patrol orders from synthetic intel, as in the 0x73C200 probe.
+                let mut tree = goal_tree(world, 1);
+                let mut node = tree.root.take().unwrap();
+                let mut grid = world.rule_size().block_grid();
+                for x in 1..=14 {
+                    crate::plans::gset(&mut grid, x, 1);
+                }
+                crate::plans::gset(&mut grid, 4, 25);
+                let mut h3 = crate::gang_ai_handlers3::Extra::default();
+                h3.intel.push(IntelRecord { grid, ..Default::default() });
+                let planned_55c = world.rule_size().tile_grid();
+                let mut h = WorldHandlers {
+                    w: world, gi: 1, ran: vec![], unported: vec![], orders: vec![], planned_55c,
+                    h3, h8: Default::default(), h6: vec![], fixes, running: vec![],
+                };
+                assert_eq!(expand(&mut tree, &mut node, &mut h), 2);
+                assert_eq!(h.ran, [54]);
+                assert_eq!(node.priority, expected);
+                let orders: Vec<_> = h.orders.iter()
+                    .map(|o| PlanOrder { node: o.node, kind: o.kind, men: o.men, bonus: o.bonus }).collect();
+                assert_eq!(orders.iter().map(|o| o.bonus).collect::<Vec<_>>(), [expected; 2]);
+                let jobs = group_jobs_with(&orders, &|_| 7, fixes.ga12);
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].priority, 7 + if corrected { expected } else { expected.min(0) });
+                tree.root = Some(node);
+                store_goal_tree(world, 1, &tree);
+            };
+            check(&mut w, -1);
+            let bytes = formats::save::write::save_file(&w.to_save(raw), None).unwrap();
+            check(&mut w, -2);
+            let mut loaded = World::from_save(formats::save::parse(&bytes).unwrap(), w.tables.clone());
+            assert_eq!(goal_tree(&loaded, 1).root.unwrap().priority, 255);
+            check(&mut loaded, 254);
+        }
+    }
+
+    fn scene_world() -> (World, Vec<formats::chunks::Chunk>) {
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let mut save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let raw = std::mem::take(&mut save.raw);
+        let mut w = World::from_save(save, tables);
+        crate::new_game::to_saved_layout(&mut w);
+        (w, raw)
+    }
+
+    // 0x6773F0 returns failure for these leaves, so the parent drops the
+    // entire sibling list and retries its own handler in the same turn.
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn failed_goal_replans_parent_instead_of_waiting() {
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = World::from_save(save, tables);
+        for corrected in [false, true] {
+            let fixes = AiPlanFixes { ga13: corrected, ga14: corrected, ..Default::default() };
+            for kind in [0, 4, 5, 9, 10, 11, 20, 33, 35, 42, 44] {
+                let mut t = goal_tree(&w, 1);
+                t.set_root(0);
+                let children = vec![t.new_node(kind), t.new_node(9)];
+                let root = t.root.as_mut().unwrap();
+                root.expanded = true;
+                root.children = children;
+                store_goal_tree(&mut w, 1, &t);
+                let turn = tree_turn_with(&mut w, 1, fixes);
+                assert_eq!(turn.ran, [kind, 0]);
+                assert_eq!(turn.result, 0);
+                assert!(turn.unported.is_empty());
+                assert!(goal_tree(&w, 1).root.unwrap().children.is_empty());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

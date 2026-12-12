@@ -658,7 +658,7 @@ pub fn stop_winner_world(h: &mut crate::gang_ai_turn::WorldHandlers<'_>, tree: &
                 } else {
                     r.grid.clone()
                 };
-                let (id, bonus) = (node.id as i32, i32::from(node.priority));
+                let (id, bonus) = (node.id as i32, node.priority);
                 let b = crate::gang_ai_handlers7::block_orders_world(h.w, h.gi, kind, g);
                 h.push_block_orders(b, |area| crate::gang_ai_turn::AiOrder { node: id, kind, men: 1, bonus, pos: crate::path::NONE, area: Some(area), serial: [0; 2] });
                 continue;
@@ -668,13 +668,13 @@ pub fn stop_winner_world(h: &mut crate::gang_ai_turn::WorldHandlers<'_>, tree: &
                 let Some(r) = intel.as_ref() else { continue };
                 for area in crate::gang_ai_patrol::patrol_orders_opt(&r.grid, 8, h.fixes.ga23) {
                     let (kind, men) = (crate::gang_ai_patrol::PATROL, crate::gang_ai_patrol::PATROL_MEN);
-                    h.push_block_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind, men, bonus: i32::from(node.priority), pos: crate::path::NONE, area: Some(area), serial: [0; 2] });
+                    h.push_block_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind, men, bonus: node.priority, pos: crate::path::NONE, area: Some(area), serial: [0; 2] });
                 }
                 continue;
             }
         };
         let men = h.w.tables.crimes.get(usize::from(kind)).map_or(0, |c| c.manpower as u8);
-        h.push_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind, men, bonus: i32::from(node.priority), pos, area: None, serial: [0; 2] });
+        h.push_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind, men, bonus: node.priority, pos, area: None, serial: [0; 2] });
         if let Some(t) = target {
             h.h3.targets.push((h.orders.len() - 1, t));
         }
@@ -878,7 +878,7 @@ impl AssetsWorld for crate::gang_ai_turn::WorldHandlers<'_> {
         for (x, y) in crate::gang_assets::run_businesses_world(self.w, self.gi) {
             let men = self.w.tables.crimes.get(2).map_or(0, |c| c.manpower as u8);
             let pos = crate::behaviour::Pos { x: x as i16, y: y as i16, ..crate::path::NONE };
-            self.push_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind: 2, men, bonus: i32::from(node.priority), pos, area: None, serial: [0; 2] });
+            self.push_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind: 2, men, bonus: node.priority, pos, area: None, serial: [0; 2] });
         }
     }
     /// [`hq_safety`] on the World, then its moves: [`move_hq`] (0x6DBC70) / [`move_hideaway`] (0x6DBC40) to the
@@ -910,7 +910,7 @@ impl AssetsWorld for crate::gang_ai_turn::WorldHandlers<'_> {
             sx: b.pos[4] as i8,
             sy: b.pos[5] as i8,
         };
-        self.push_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind: 17, men, bonus: i32::from(node.priority), pos, area: None, serial: [0; 2] });
+        self.push_order(crate::gang_ai_turn::AiOrder { node: node.id as i32, kind: 17, men, bonus: node.priority, pos, area: None, serial: [0; 2] });
         record_assets_bribe(&mut self.h3, self.orders.len() - 1, b);
     }
     fn assets_input(&mut self) -> AssetsInput {
@@ -1746,7 +1746,7 @@ pub fn racket_upkeep_world(h: &mut crate::gang_ai_turn::WorldHandlers<'_>, node:
             }
         }
     }
-    let bonus = i32::from(node.priority);
+    let bonus = node.priority;
     if let Some(g) = out.block.clone() {
         let id = node.id as i32;
         let b = crate::gang_ai_handlers7::block_orders_world(h.w, gi, RACKET_BLOCK_ORDER, g);

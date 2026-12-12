@@ -424,6 +424,11 @@ impl Wr for Type21 {
         }
     }
 }
+impl Wr for super::person::TreePriority {
+    fn wr(&self, w: &mut Vec<u8>) {
+        w.push(self.0 as u8);
+    }
+}
 impl Wr for TreeNode {
     fn wr(&self, w: &mut Vec<u8>) {
         self.head.wr(w);

@@ -112,7 +112,7 @@ pub fn attack_robbery_world(h: &mut crate::gang_ai_turn::WorldHandlers<'_>, node
             node: node.id as i32,
             kind: PATROL,
             men: PATROL_MEN,
-            bonus: i32::from(node.priority),
+            bonus: node.priority,
             pos: crate::path::NONE,
             area: Some(area),
             serial: [0; 2],

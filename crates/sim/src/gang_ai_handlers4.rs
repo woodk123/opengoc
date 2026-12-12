@@ -400,7 +400,7 @@ pub fn attack_protection_world(h: &mut crate::gang_ai_turn::WorldHandlers<'_>, t
     if let Some(r) = h.h3.intel.get_mut(t).filter(|_| t < 4) {
         r.owned = owned;
     }
-    let bonus = i32::from(node.priority);
+    let bonus = node.priority;
     for o in orders {
         let (kind, pos) = match o {
             ProtectionOrder::Smash { kind, pos } => (kind, pos),

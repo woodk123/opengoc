@@ -1109,7 +1109,7 @@ pub fn econ_of(w: &World, gi: usize) -> Econ {
 struct Six<'a, 'b> {
     h: &'a mut crate::gang_ai_turn::WorldHandlers<'b>,
     node: i32,
-    priority: i8,
+    priority: i32,
     fix_ga17: bool,
 }
 
@@ -1135,7 +1135,7 @@ impl Six<'_, '_> {
             node: self.node,
             kind: o.kind,
             men,
-            bonus: i32::from(self.priority),
+            bonus: self.priority,
             pos,
             area: None,
             serial: [0; 2],

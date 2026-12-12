@@ -762,6 +762,16 @@ record! {
     }
 }
 
+/// Live node priority (`+0x40`) is a signed dword. Only the low byte is saved
+/// (0x674BA0). The loader (0x674960) reads it over the constructor's zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreePriority(pub i32);
+impl Rd for TreePriority {
+    fn rd(c: &mut Cur) -> Result<Self> {
+        Ok(Self(i32::from(c.u8()?)))
+    }
+}
+
 record! {
     /// Node of the gang's tree (`0x674960`, 0x98 bytes, vtable `0x780F5C`): fields, then `+0x45` children.
     pub struct TreeNodeHead {
@@ -770,7 +780,7 @@ record! {
         f_04: u32,
         f_44: u8,
         f_46: u8,
-        f_40: u8,
+        f_40: TreePriority,
         f_08: [u8; 8],
     }
 }

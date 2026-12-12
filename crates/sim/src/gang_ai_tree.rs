@@ -38,8 +38,8 @@ pub struct GoalNode {
     pub data: [u8; 8],
     /// `+0x1C`.
     pub id: u32,
-    /// `+0x40` priority bonus given to the node's orders (`+0x54`).
-    pub priority: i8,
+    /// `+0x40` priority bonus copied in full to the node's orders (`+0x54`, 0x6751F0).
+    pub priority: i32,
     /// `+0x44`.
     pub expanded: bool,
     /// `+0x46`.
@@ -91,10 +91,10 @@ impl GoalTree {
         }
         if k < 61 {
             self.present[k] = 1;
-            self.counts[k] += 1;
+            self.counts[k] = self.counts[k].wrapping_add(1);
         }
         if ID_TYPES.contains(&kind) {
-            self.next_id += 1;
+            self.next_id = self.next_id.wrapping_add(1);
         }
         GoalNode { kind, data, id: self.next_id, ..GoalNode::default() }
     }
@@ -109,7 +109,7 @@ impl GoalTree {
     pub fn delete_opt(&mut self, n: GoalNode, fix_ga14: bool) {
         let k = usize::from(n.kind);
         if k < 61 {
-            self.counts[k] -= 1;
+            self.counts[k] = self.counts[k].wrapping_sub(1);
             if !fix_ga14 || self.counts[k] <= 0 {
                 self.present[k] = 0;
             }
@@ -267,6 +267,23 @@ mod tests {
 
     fn tree() -> GoalTree {
         GoalTree { root: None, present: [0; 61], next_id: 0, counts: [0; 61] }
+    }
+
+    #[test]
+    fn restored_goal_counters_wrap_as_dwords() {
+        let mut t = tree();
+        t.next_id = u32::MAX;
+        assert_eq!(t.new_node(6).id, u32::MAX);
+        assert_eq!(t.new_node(29).id, 0);
+        assert_eq!(t.next_id, 0);
+        for ga14 in [false, true] {
+            t.counts[1] = i32::MAX;
+            let n = t.new_node(1);
+            assert_eq!(t.counts[1], i32::MIN);
+            t.delete_opt(n, ga14);
+            assert_eq!(t.counts[1], i32::MAX);
+            assert_eq!(t.has(1), ga14);
+        }
     }
 
     #[test]

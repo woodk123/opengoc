@@ -171,7 +171,7 @@ pub fn lawyer_pick(cands: &[(u8, i32)], m: &LawyerMoney) -> LawyerPick {
 impl WorldHandlers<'_> {
     /// The recruit block orders (15) on the planning list, with their serials (`push_block_orders`).
     fn push_recruit_orders(&mut self, node: &GoalNode, areas: (Vec<BitGrid>, i16)) {
-        let (id, bonus) = (node.id as i32, i32::from(node.priority));
+        let (id, bonus) = (node.id as i32, node.priority);
         self.push_block_orders(areas, |a| AiOrder { node: id, kind: RECRUIT, men: 1, bonus, pos: crate::path::NONE, area: Some(a), serial: [0; 2] });
     }
 

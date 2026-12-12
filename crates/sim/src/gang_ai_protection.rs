@@ -96,7 +96,7 @@ pub fn collect_grid(w: &World, gi: usize) -> formats::save::objects::BitGrid {
 /// Collect Protection 0x694CF0: block orders 7 (manpower 1) over [`collect_grid`]; always 2.
 pub fn collect_protection(h: &mut WorldHandlers<'_>, node: &mut GoalNode) -> u8 {
     let g = collect_grid(h.w, h.gi);
-    let (id, bonus) = (node.id as i32, i32::from(node.priority));
+    let (id, bonus) = (node.id as i32, node.priority);
     let b = crate::gang_ai_handlers7::block_orders_world(h.w, h.gi, COLLECT_PROTECTION, g);
     h.push_block_orders(b, |area| AiOrder { node: id, kind: COLLECT_PROTECTION, men: 1, bonus, pos: crate::path::NONE, area: Some(area), serial: [0; 2] });
     node.expanded = true;
