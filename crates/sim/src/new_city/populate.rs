@@ -205,7 +205,7 @@ fn type1c(h: formats::save::objects::person::Hood) -> formats::save::objects::pe
 /// Steps 20-22's gang people as World objects (run 33 C: before, only their init records were kept, and a new
 /// city's gangs had nobody to give orders to). Per gang `g` (EmuNewCity6 `nc29e/set1.members`):
 /// - the HQ pass's lieutenant (type 0x1C, gang list `+0x1BC`, World `t1c`) on the HQ building, made its
-///   controller; `+0x84` = 0x20000 | 0x100 << g | g, `+0x9D` = 100, attitude h - f + 70 towards every gang; he runs
+///   controller; `+0x84` = 0x20000 | 0x100 << g | g, `+0x9D` = 100, attitude h - f + 50 (+20 outside territory); he runs
 ///   the HQ (run 34 L: `+0x150` bit 0, and `+0x138` = the week tail's takings that `Gangster_week`
 ///   0x4C3AA0 moved there from `+0x134`, written by the build after `Block_week` (run 34 T, `week_tail::block_weeks`);
 ///   without the bit the first `Week_end` turned him into a plain hood and the HQ lost its controller);
@@ -259,7 +259,19 @@ pub fn place_gang_members(
                 s
             }
         };
-        let h = member_hood(t, lt, 0x1C, building, g, (0x20000 | (0x100u32.checked_shl(g as u32).filter(|_| g < 4).unwrap_or(0)) | gi, 0, 100, 0), wage(HoodClass::Gangster, lt, g), (70, 70), layout, &mut lt_serial);
+        let mut h = member_hood(t, lt, 0x1C, building, g, (0x20000 | (0x100u32.checked_shl(g as u32).filter(|_| g < 4).unwrap_or(0)) | gi, 0, 100, 0), wage(HoodClass::Gangster, lt, g), (70, 70), layout, &mut lt_serial);
+        // At 0x6D8DA7 the runner is still at his random placement. 0x4DB6A0
+        // checks territory there (0x6096B0) before this gang claims its HQ.
+        // Only the earlier gangs' blocks count. The returned byte wraps.
+        if let Some((x, y)) = lt.pos {
+            for other in 0..g.min(4) {
+                let grid = crate::week::territory_grid(crate::week::gang_data(w, other));
+                if crate::territory::bit(grid, i32::from(x) / 5, i32::from(y) / 5) {
+                    let attitude = &mut h.base.base.base.base.attitude[other];
+                    *attitude = attitude.wrapping_sub(20);
+                }
+            }
+        }
         let mut runner = type1c(h);
         runner.b_0 = 1;
         // the HQ pass drops the runner's own route (`+0x54` = NULL in the emulated type-0x1C; the serial stays taken)

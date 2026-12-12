@@ -4,9 +4,7 @@
 //! 0x656413 and the week updates).
 //!
 //! [`hq_pass`] runs the draws in the emulator's order (seed 1 draw-exact through draw 1 183 421, test
-//! `new_city_rust_map`); [`apply_hqs`] writes the HQ tiles into the Rust map. Building a `crate::world::World`
-//! from this (save-format city blocks, gang objects with lieutenant / attitudes) is `TODO`: the World is built
-//! from save structures only today (`World::from_save`), see `re/notes/run14_newcity2_handover.md`.
+//! `new_city_rust_map`). [`super::build::build_with`] uses [`apply_hqs`] and the returned starts to build the World.
 
 use super::hq::{self, HoodInit, HqAttitude, HqSite, HqTables};
 use crate::map::Map;
@@ -79,6 +77,10 @@ pub fn hq_pass_n(
     let r = (rng.next() & 3) as i32;
     let mut done: Vec<(i32, i32)> = Vec::new();
     let mut out: Vec<GangStart> = Vec::with_capacity(gangs);
+    // 0x6566A0 installs each centre before the next lieutenant's Civilian_init.
+    // 0x606DC0 skips a vacant lot (kind 1), but calls 0x6071E0 on a completed
+    // HQ (kind 2), consuming door draws. Keep the caller's pre-HQ map intact.
+    let mut live = map.clone();
     for g in 0..gangs {
         let quadrant = hq::area_of(g, r, gangs);
         let mut near_trace = None;
@@ -86,17 +88,19 @@ pub fn hq_pass_n(
             Some(s) => s,
             None => {
                 let near = hq::hq_start_radius(inp.opponents).map(|r| (r, &mut *rng, Some(&mut near_trace)));
-                match hq::find_hq_near(map, inp.tables, quadrant, &done, near) {
+                match hq::find_hq_near(&live, inp.tables, quadrant, &done, near) {
                     Some(s) => s,
-                    None if gangs > 4 => (0..4).find_map(|q| hq::find_hq(map, inp.tables, q, &done))?,
+                    None if gangs > 4 => (0..4).find_map(|q| hq::find_hq(&live, inp.tables, q, &done))?,
                     None => return None,
                 }
             }
         };
         done.push(site.building);
-        let lieutenant = hq::lieutenant_init(pw, inp.cg, inp.k, inp.ic, inp.nicknames, g, rng);
+        let mut person = PersonWorld { map: &live, faces: &mut *pw.faces, next_id: &mut *pw.next_id, ..*pw };
+        let lieutenant = hq::lieutenant_init(&mut person, inp.cg, inp.k, inp.ic, inp.nicknames, g, rng);
         let mut hq_look = Look::default();
         let hq_b5c = hq::hq_tile(&inp.looks, &mut hq_look, rng);
+        apply_hq(&mut live, g, &site);
         let ctl = hq::controllers(map, &done);
         let attitudes = hq::attitude_pass(&ctl, site.centre, map.rule_size(), rng);
         out.push(GangStart { quadrant, site, lieutenant, hq_b5c, hq_look, attitudes, near: near_trace, seed_after: rng.seed });

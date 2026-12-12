@@ -2874,17 +2874,19 @@ fn direct_launch(args: &[String]) -> bool {
         && ["--save", "--new", "--png", "--save-out"].iter().any(|n| args.iter().any(|a| a == n))
 }
 
-fn direct_start(g: &GameDir, args: &[String]) -> Result<Session, String> {
+fn direct_start(g: &GameDir, args: &[String], clock: Option<fn() -> u32>) -> Result<Session, String> {
     let arg = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].as_str());
     if let Some(seed) = arg("--new-city").and_then(|v| v.parse::<u32>().ok()) {
         let leader = setup::Leader { first: "Earl".into(), ..setup::Leader::default() };
         return Session::new_city(g, &setup::Setup::default(), &leader, seed);
     }
-    match (arg("--new"), arg("--save")) {
+    let mut s = match (arg("--new"), arg("--save")) {
         (Some(scenario), _) => Session::new_game(g, scenario),
         (_, Some(save)) => Session::load(g, save),
         _ => Session::load(g, "Week 25.011"),
-    }
+    }?;
+    s.finish_file_launch(clock);
+    Ok(s)
 }
 
 fn main() {
@@ -2956,6 +2958,7 @@ fn main() {
     let mut menu_args = args.clone();
     let seed = arg(&args, "--seed").and_then(|v| v.parse::<u32>().ok());
     let mut street_zoom = None;
+    let clock = (!headless).then_some(platform::win32::tick_count as fn() -> u32);
     'frontend: loop {
     // one menu attempt: the launch and the pick
     struct Attempt {
@@ -2965,7 +2968,7 @@ fn main() {
     let mut return_to_menu = false;
     let menu_out = if direct {
         street_zoom = apply_edition(&args, edition, display_toml.as_deref(), headless);
-        let s = direct_start(&g, &args).unwrap_or_else(|e| fail(e));
+        let s = direct_start(&g, &args, clock).unwrap_or_else(|e| fail(e));
         Ok(Some((Attempt {
             launch: mainmenu::Launch::Quit,
             picked: mainmenu::Picked { res: String::new(), ui: None },
@@ -2980,7 +2983,6 @@ fn main() {
         },
         |a: &Attempt| {
             street_zoom = apply_edition(&args, edition, display_toml.as_deref(), headless);
-            let clock = (!headless).then_some(platform::win32::tick_count as fn() -> u32);
             mainmenu::start(&g, a.launch.clone(), seed, clock).map(|o| o.unwrap_or_else(|| std::process::exit(0)))
         },
         |e| show_start_error(&args, e),

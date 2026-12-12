@@ -2887,8 +2887,8 @@ impl Menu {
 
 /// Builds the session of a launch (`App_start_game` 0x72BA90 by launch mode); `Ok(None)` for Exit. Games started
 /// here record the Hall of Fame (hof.rs).
-/// `seed`: the new city's generator seed (`None`: from the time, as the original).
-/// `clock`: the live uptime for the new gangs, omitted for deterministic snapshots.
+/// `seed`: an explicit new-city seed overrides the uptime read in 0x46A940.
+/// `clock`: the live uptime for startup and gang creation, omitted for deterministic snapshots.
 pub fn start(g: &GameDir, l: Launch, seed: Option<u32>, clock: Option<fn() -> u32>) -> Result<Option<crate::session::Session>, String> {
     use crate::session::Session;
     hof::enable_recording(g);
@@ -2898,11 +2898,11 @@ pub fn start(g: &GameDir, l: Launch, seed: Option<u32>, clock: Option<fn() -> u3
         Launch::Scenario { title, leader } => Session::new_game_with(g, &title, &leader)?,
         Launch::Tutorial { file, leader } => Session::start_tutorial(g, &file, &leader)?,
         Launch::NewCity { setup, leader } => {
-            let seed = seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32));
-            Session::new_city_with_clock(g, &setup, &leader, seed, &[], sim::map_size::MapSize::ORIGINAL, sim::gang_slots::ORIGINAL_GANGS, clock)?
+            let seed = seed.unwrap_or_else(clock.unwrap_or(platform::win32::tick_count));
+            return Session::new_city_with_clock(g, &setup, &leader, seed, &[], sim::map_size::MapSize::ORIGINAL, sim::gang_slots::ORIGINAL_GANGS, clock).map(Some);
         }
     };
-    s.clock = clock;
+    s.finish_file_launch(clock);
     Ok(Some(s))
 }
 

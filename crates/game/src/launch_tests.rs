@@ -9,6 +9,44 @@ use crate::menu_attempt;
 use crate::mainmenu::Launch;
 use crate::direct_launch;
 
+/// The two resets in App_start_game (0x72C224, 0x72C362) bracket the loading delay.
+/// A tutorial file also exercises the normal saved-game loader without a private save.
+#[test]
+#[ignore = "requires OPENGOC_GAME_DIR and OPENGOC_GAME_EXE"]
+fn file_launch_clock_menu() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NOW: AtomicU32 = AtomicU32::new(73);
+    fn now() -> u32 { NOW.fetch_add(1002, Ordering::SeqCst) }
+    let g = formats::GameDir::locate(&[]).expect("game installation");
+    for launch in [
+        Launch::Save(g.path("Tutorials/Tutorial1.dat")),
+        Launch::Scenario { title: "Scene1.dat".into(), leader: Default::default() },
+        Launch::Tutorial { file: "Tutorial1.dat".into(), leader: Default::default() },
+    ] {
+        NOW.store(73, Ordering::SeqCst);
+        let s = crate::mainmenu::start(&g, launch, None, Some(now)).unwrap().unwrap();
+        let city = &s.world.game.city;
+        assert_eq!((city.g_16dc, city.g_944), (1075, 1075));
+        assert_eq!((s.tick.clock.time, s.tick.clock.week_start), (1075, 1075));
+        assert_eq!(NOW.load(Ordering::SeqCst), 2077);
+    }
+}
+
+#[test]
+#[ignore = "requires OPENGOC_GAME_DIR and OPENGOC_GAME_EXE"]
+fn file_launch_clock_direct_and_headless() {
+    let g = formats::GameDir::locate(&[]).expect("game installation");
+    for (option, file) in [("--new", "Scene1.dat"), ("--save", "Tutorial1.dat")] {
+        let args = [option.into(), file.into()];
+        let live = crate::direct_start(&g, &args, Some(|| 1075)).unwrap();
+        assert_eq!((live.tick.clock.time, live.tick.clock.week_start), (1075, 1075));
+        let headless = crate::direct_start(&g, &args, None).unwrap();
+        let raw = crate::session::Session::load(&g, file).unwrap();
+        let city = &raw.world.game.city;
+        assert_eq!((headless.tick.clock.time, headless.tick.clock.week_start), (city.g_16dc, city.g_944));
+    }
+}
+
 #[test]
 fn explicit_headless_menu_launch_is_not_mistaken_for_a_direct_save_load() {
     assert!(!direct_launch(&["game".into(), "--menu".into(), ["tuto", "rial"].concat(), "tutorial-file".into(), "--png".into(), "out.png".into()]));

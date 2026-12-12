@@ -116,6 +116,26 @@ impl Setup {
 }
 
 impl Session {
+    /// App_start_game calls Game_reset_clock (0x5C3C50) before and after its loading
+    /// delay (0x72C224, 0x72C362). The second sample replaces both timestamps.
+    pub(crate) fn launch_time(now: fn() -> u32) -> u32 {
+        let _ = now();
+        now()
+    }
+
+    /// Modes 3, 4 and 6 share the same handoff. Keep it outside Session::load so
+    /// in-game loads and headless replays can start at the file's own clock.
+    pub(crate) fn finish_file_launch(&mut self, clock: Option<fn() -> u32>) {
+        self.clock = clock;
+        if let Some(now) = clock {
+            let t = Self::launch_time(now);
+            self.tick.clock.time = t;
+            self.tick.clock.week_start = t;
+            self.world.game.city.g_16dc = t;
+            self.world.game.city.g_944 = t;
+        }
+    }
+
     /// A scenario launch (`App_start_game` 0x72BA90 mode 4, single player) with the menu's leader record:
     /// `Game_load` 0x450F80 of the scenario, then `Launch_apply_leaders` 0x669190 puts `leader` at the head of
     /// gang 0 (`sim::new_game::start_scenario`). `name` is a title of `Data\Scenario.txt` (any case) or a file
@@ -177,11 +197,13 @@ impl Session {
     pub fn new_city_in_place(&self, g: &GameDir, seed: u32) -> Result<Session, String> {
         let l = &self.launch;
         // Fan (run 81 f): the gangs keep their own difficulties (`sim::gang_difficulty`; empty in the Legacy edition)
-        let mut ns = Session::new_city_with(g, &Setup::from_g25a8(&l.g25a8), &l.leader, seed, &self.world.gang_difficulty)?;
+        let mut ns = Session::build_city(
+            g, &Setup::from_g25a8(&l.g25a8), &l.leader, seed, &self.world.gang_difficulty,
+            sim::map_size::MapSize::ORIGINAL, sim::gang_slots::ORIGINAL_GANGS, self.clock, Some(self),
+        )?;
         ns.world.game.city.g_86d4 = self.world.game.city.g_86d4;
         ns.launch = l.clone();
         ns.launch_leader = self.launch_leader.clone();
-        ns.clock = self.clock;
         // nothing reseeds the C runtime generator
         ns.world.crt = self.world.crt.clone();
         Ok(ns)

@@ -13,8 +13,7 @@
 //! The generator seed: launch mode 2 of `App_start_game` 0x72BA90 calls 0x46A940 (`srand(GetTickCount())`, kept in
 //! game `+0x86D4`), then `ReportKind6_ctor` 0x5A48F0 (no draws), `Net_lobby_setup` 0x46B7C0 (no game `rand`, run 35
 //! rand audit) and `Game_new_city` 0x654C50: the front end's earlier draws are overwritten by that `srand`, so the
-//! city depends only on the tick count; a time-based seed is used here (run 50 f5). The build itself is documented as not complete
-//! (sim::new_city::build module docs: trams / vehicles / police objects etc.).
+//! city depends only on the tick count unless an explicit seed was supplied.
 
 use crate::session::Session;
 use crate::setup::{Leader, Setup};
@@ -48,6 +47,10 @@ impl Session {
     }
 
     pub(crate) fn new_city_with_clock(g: &GameDir, setup: &Setup, leader: &Leader, seed: u32, gang_difficulty: &[u8], size: sim::map_size::MapSize, gangs: usize, clock: Option<fn() -> u32>) -> Result<Session, String> {
+        Self::build_city(g, setup, leader, seed, gang_difficulty, size, gangs, clock, None)
+    }
+
+    pub(crate) fn build_city(g: &GameDir, setup: &Setup, leader: &Leader, seed: u32, gang_difficulty: &[u8], size: sim::map_size::MapSize, gangs: usize, clock: Option<fn() -> u32>, replacing: Option<&Session>) -> Result<Session, String> {
         // run 82 k (gate P9): only the base's world, source and chunk list are used; its tick state goes at once
         let Session { world: mut base_world, source: base_source, raw: base_raw, .. } = Session::load(g, "Scene1.dat")?;
         // the vehicle sprite table's direction counts: the street furniture's directions (run 32 I)
@@ -109,6 +112,18 @@ impl Session {
         }
         crate::names::init(g);
         sim::new_city::gangs::gang_names(&mut world, &settings, &|i, grp, which, sex| crate::names::get(i, grp, which, sex).map(str::to_string));
+        // Game_new_city leaves both times alone. The in-place paths (0x7045F0 and
+        // 0x7047D0) retain them. App_start_game 0x72BA90 calls Game_reset_clock
+        // 0x5C3C50 twice after the gang constructors. The last sample sets both
+        // times. Headless launches use the same fixed uptime as Gang_ctor.
+        let (time, week_start) = if let Some(old) = replacing {
+            (old.tick.clock.time, old.tick.clock.week_start)
+        } else {
+            let t = Self::launch_time(clock.unwrap_or(|| 1000));
+            (t, t)
+        };
+        world.game.city.g_16dc = time;
+        world.game.city.g_944 = week_start;
         let mut tick = TickState::new(&world);
         if let Ok(p) = g.read("Graphics/PeopleSprites.dat").map_err(|e| e.to_string()).and_then(|b| formats::people::parse(&b).map_err(|e| e.to_string())) {
             tick = tick.with_people_sprites(&p);
@@ -136,6 +151,58 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires OPENGOC_GAME_DIR and OPENGOC_GAME_EXE"]
+    fn new_city_in_place_keeps_the_live_clock_pair() {
+        let g = GameDir::locate(&[]).expect("game installation");
+        let mut s = Session::new_city_with_clock(&g, &Setup::default(), &Leader::default(), 1, &[], sim::map_size::MapSize::ORIGINAL, 4, Some(|| 97)).unwrap();
+        s.world.game.city.g_16dc = 4200;
+        s.world.game.city.g_944 = 4100;
+        s.tick.clock.time = 4200;
+        s.tick.clock.week_start = 4100;
+        let fresh = s.new_city_in_place(&g, 41).unwrap();
+        let city = &fresh.world.game.city;
+        assert_eq!((city.g_16dc, city.g_944), (4200, 4100));
+        assert_eq!((fresh.tick.clock.time, fresh.tick.clock.week_start), (4200, 4100));
+        assert_eq!(sim::week::gang_data(&fresh.world, 0).f_824, 97);
+        assert_eq!(city.g_86d4, s.world.game.city.g_86d4);
+    }
+
+    #[test]
+    #[ignore = "requires OPENGOC_GAME_DIR and OPENGOC_GAME_EXE"]
+    fn new_city_samples_the_launch_clock_unless_seeded() {
+        use crate::mainmenu::{start, Launch};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(41);
+        fn clock() -> u32 { NEXT.fetch_add(1, Ordering::SeqCst) }
+        let g = GameDir::locate(&[]).expect("game installation");
+        let launch = || Launch::NewCity { setup: Setup::default(), leader: Leader::default() };
+        let live = start(&g, launch(), None, Some(clock)).unwrap().unwrap();
+        assert_eq!(live.world.game.city.g_86d4, 41);
+        assert_eq!(sim::week::gang_data(&live.world, 0).f_824, 42);
+        let seeded = start(&g, launch(), Some(41), Some(clock)).unwrap().unwrap();
+        assert_eq!(seeded.world.game.city.g_86d4, 41);
+        assert_eq!(seeded.world.rng.seed, live.world.rng.seed);
+        assert_eq!(sim::week::gang_data(&seeded.world, 0).f_824, 48);
+    }
+
+    /// 0x72BA90 resets the clock twice after the new gangs have taken their constructor times.
+    #[test]
+    #[ignore = "requires OPENGOC_GAME_DIR and OPENGOC_GAME_EXE"]
+    fn new_city_resets_the_template_clock_before_the_first_tick() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(73);
+        fn clock() -> u32 { NEXT.fetch_add(1, Ordering::SeqCst) }
+        let g = GameDir::locate(&[]).expect("game installation");
+        let s = Session::new_city_with_clock(&g, &Setup::default(), &Leader::default(), 1, &[], sim::map_size::MapSize::ORIGINAL, 4, Some(clock)).unwrap();
+        let ids: Vec<_> = (0..4).map(|i| sim::week::gang_data(&s.world, i).f_824).collect();
+        assert_eq!(ids, [73, 74, 75, 76]);
+        let city = &s.world.game.city;
+        assert_eq!((city.g_16dc, city.g_944), (78, 78));
+        assert_eq!((s.tick.clock.time, s.tick.clock.week_start), (78, 78));
+        assert_eq!(NEXT.load(Ordering::SeqCst), 79);
+    }
 
     #[test]
     fn successive_cities_get_the_identity_from_their_own_constructor_clock() {

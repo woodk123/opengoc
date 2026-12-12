@@ -88,8 +88,8 @@ pub fn template(mut w: World) -> World {
 /// fields (run 49 E, EmuNewCity8 `G` dumps of 19 new cities at the end of `Game_new_city`, game bytes 0..0x2600):
 /// `g_16d8` / `g_16d9` = 1, `g_20c` = 0x01010101, `g_16ec` = 1, `g_2594` = 0 on every dump, the scenario's values;
 /// the portrait base `g_16e0` = 0 on every dump (`Game_ctor` 0x650EE0 writes `rand()` then 0; the scenario has
-/// 30612): set here; the clock pair `g_16dc` / `g_944` = 0 there, but `Game_reset_clock` 0x5C3C50 (from `App_start_game`) sets both to `GetTickCount()`
-/// when a week is set up (`tick::Clock`), so they have no fixed value (the scenario's equal pair stands in);
+/// 30612): set here. The session supplies the clock pair `g_16dc` / `g_944` from the previous game
+/// for an in-place rebuild or from `Game_reset_clock` 0x5C3C50 for a fresh launch.
 /// the power shares `g_2598` come from `PowerShare_week` in the build's week
 /// tail (`build::build_with`); `g_849c` / `g_84a0` (past the dump) are zeroed by `Game_ctor` (the scenario's are 0);
 /// `g_86d4` is the launch's seed (`game::session_city`).
