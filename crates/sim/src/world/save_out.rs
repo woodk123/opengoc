@@ -510,6 +510,7 @@ impl World {
         crate::tick::vehicle_leave::trim_lane_counts(self);
         crate::fix_refs::week_fix_references(self);
         let mut s = self.to_save(raw);
+        super::tree_links::mask_saved_bribe_pointers(&mut s.objects);
         // run 76 b: chunk 20 = the running game's arrest markers (game list `+0x2A8`, kept in the tick state; empty
         // between weeks). Without a tick state the World's loaded list is written back.
         if let Some(st) = &tick {
@@ -589,6 +590,43 @@ fn saved_tile_header(kind: u8, junction: bool, anchor: Option<(u8, u16, u16)>) -
         (0, _) => (kind, -1, i32::from(junction)),
         (3 | 9, Some((_, x, y))) => (kind, i32::from(x % 5), i32::from(y % 5)),
         _ => (kind, -1, -1),
+    }
+}
+
+#[cfg(test)]
+mod tree_save_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn game_save_masks_nested_bribe_pointer_but_keeps_target_and_live_data() {
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let mut save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let raw = std::mem::take(&mut save.raw);
+        let mut w = World::from_save(save, tables);
+        crate::new_game::to_saved_layout(&mut w);
+        let target = w.gangs[0].boss;
+        let id = w.obj(target).game_id.unwrap();
+        let mut tree = crate::gang_ai_turn::goal_tree(&w, 1);
+        tree.set_root(1);
+        let mut child = tree.new_node(0x24);
+        child.data[..4].copy_from_slice(&w.bribe_tag(Some(target)).to_le_bytes());
+        child.data[4..].copy_from_slice(&[1, 2, 3, 4]);
+        tree.root.as_mut().unwrap().children.push(child);
+        crate::gang_ai_turn::store_goal_tree(&mut w, 1, &tree);
+        // Older saves can contain a nonzero pointer word alongside the chunk-12 target.
+        let root = crate::week::gang_data_mut(&mut w, 1).tree.root.as_mut().unwrap();
+        root.children[0].head.f_08[..4].copy_from_slice(&0x12345678u32.to_le_bytes());
+        let live = root.clone();
+        let bytes = formats::save::write::save_file(&w.game_save(raw), None).unwrap();
+        let saved = formats::save::parse(&bytes).unwrap();
+        let root = saved.objects.chunk7.gang.tree.root.unwrap();
+        assert_eq!(root.head, live.head);
+        assert_eq!(root.children[0].head.f_08, [0, 0, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(saved.refs.gangs[1].0.tree.root.as_ref().unwrap().children[0].f_8, Some(Some(id)));
+        assert_eq!(crate::week::gang_data(&w, 1).tree.root.as_ref(), Some(&live));
+        assert_eq!(w.bribe_node_tag(w.gangs[1].boss, 1), w.bribe_tag(Some(target)));
     }
 }
 

@@ -11,8 +11,8 @@
 //! `Game_object_by_id`(id) when the id is present (NULL when not found) and leaves the node's data bytes as loaded
 //! otherwise (NULL in any file the original wrote: its writer writes "not present" only for NULL); Bribe 0x4B3970
 //! reads that pointer (NULL → result 0, else its type `+0x0A`). On the World the target is the node's
-//! `tree.node.+0x8` link (none = NULL); the node's data bytes stay as loaded so that a loaded game saves back
-//! byte-identical. The sim's handlers keep an `ObjId` tag in the data bytes `+0x08..+0x0B` instead
+//! `tree.node.+0x8` link (none = NULL). The raw round trip keeps the loaded bytes, while Game_save masks
+//! the pointer in its output copy. The sim's handlers keep an `ObjId` tag in the data bytes `+0x08..+0x0B` instead
 //! ([`World::bribe_tag`]): `goal_tree` sets it from the link ([`World::bribe_node_tag`]), and a Bribe node made
 //! in play gets its link from the tag when the tree is stored.
 //!
@@ -48,6 +48,22 @@ fn each_node_mut(node: &mut TreeNode, next: &mut u32, f: &mut dyn FnMut(u32, &mu
     *next += 1;
     for c in node.children.iter_mut() {
         each_node_mut(c, next, f);
+    }
+}
+
+/// 0x674BA0 temporarily zeroes a Bribe node's +8 pointer while writing its eight
+/// data bytes. The target id is written separately in chunk 12 by 0x675040.
+pub(super) fn mask_saved_bribe_pointers(o: &mut formats::save::objects::chunks::Objects) {
+    for gang in [&mut o.chunk6.gang, &mut o.chunk7.gang].into_iter()
+        .chain(o.chunk8.iter_mut().chain(&mut o.chunk9.gang3).chain(&mut o.more_gangs).map(|c| &mut c.gang))
+    {
+        if let Some(root) = gang.tree.root.as_mut() {
+            each_node_mut(root, &mut 0, &mut |_, n| {
+                if n.head.f_04 == BRIBE {
+                    n.head.f_08[..4].fill(0);
+                }
+            });
+        }
     }
 }
 
@@ -88,6 +104,38 @@ impl World {
         self.game.chunk16.get(tag as usize).map(|c| c.v4)
     }
 
+    /// 0x674C80 replaces a saved case pointer with the result of 0x485800,
+    /// including a null result when no case with the saved id exists.
+    pub(super) fn resolve_saved_tree_cases(&mut self) {
+        for gi in 0..self.gangs.len() {
+            let g = self.gangs[gi].boss;
+            for i in 0..self.obj(g).links.len() {
+                let link = &self.obj(g).links[i];
+                if link.field == F_C && matches!(link.target, Ref::Unresolved { id, .. }
+                    if !self.game.chunk16.iter().any(|case| case.v4 == id))
+                {
+                    self.clear_case_node(g, i);
+                }
+            }
+        }
+    }
+
+    /// 0x6779C0 clears the same pointer that 0x674BA0 writes in the node
+    /// data and 0x675040 writes as an optional case id in the references.
+    pub(crate) fn clear_case_node(&mut self, gang: ObjId, link: usize) {
+        let g = self.obj_mut(gang);
+        let index = g.links[link].at[0];
+        g.links[link].target = Ref::Null;
+        let ObjData::Gang(data) = &mut g.data else { return };
+        if let Some(root) = data.tree.root.as_mut() {
+            each_node_mut(root, &mut 0, &mut |i, n| {
+                if i == index && n.head.f_04 == A_CASE {
+                    n.head.f_08[4..].fill(0);
+                }
+            });
+        }
+    }
+
     /// Stores `root` as gang `g`'s tree. `keys` are the nodes' [`crate::gang_ai_tree::GoalNode::key`]s in
     /// pre-order (old pre-order number + 1, 0 = made in play). The `tree.node.*` links move with their nodes (the
     /// first copy of a key keeps them; links of deleted nodes go). A Bribe node keeps its old data bytes `+0x08..`
@@ -113,7 +161,15 @@ impl World {
                 if n.head.f_04 == A_CASE {
                     let k = keys.get(i as usize).copied().unwrap_or(0) as usize;
                     let old_k = k.checked_sub(1).filter(|&k| map.get(k).copied().flatten() == Some(i));
-                    cases.push((i, Some(u32::from_le_bytes(n.head.f_08[4..].try_into().unwrap())), old_k));
+                    let tag = u32::from_le_bytes(n.head.f_08[4..].try_into().unwrap());
+                    // The missing case sentinel is internal. Store the
+                    // original's null pointer and never restore stale bytes.
+                    if tag == A_CASE_NULL {
+                        n.head.f_08[4..].fill(0);
+                        cases.push((i, None, None));
+                    } else {
+                        cases.push((i, Some(tag), old_k));
+                    }
                     return;
                 }
                 if n.head.f_04 != BRIBE {
@@ -142,7 +198,7 @@ impl World {
             let want = tag.and_then(|t| self.a_case_id(t));
             let have = self.obj(g).links.iter().find(|l| l.field == F_C && l.at[0] == i).map(|l| l.target);
             let have_id = match have {
-                Some(Ref::Unresolved { id, .. }) if self.game.chunk16.iter().any(|c| c.v4 == id) => Some(id),
+                Some(Ref::Unresolved { id, .. }) => Some(id),
                 _ => None,
             };
             if want == have_id {

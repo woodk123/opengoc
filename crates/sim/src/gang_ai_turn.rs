@@ -1115,7 +1115,8 @@ impl WorldHandlers<'_> {
             if let Some(e) = self.w.game.chunk16.get_mut(k) {
                 e.b8 = 0;
             }
-            node.data[4..8].copy_from_slice(&0u32.to_le_bytes());
+            // 0x4B2150 clears the pointer. Tag zero denotes the first case.
+            node.data[4..8].copy_from_slice(&crate::world::A_CASE_NULL.to_le_bytes());
             return 2;
         }
         let weeks = cases[k].0.weeks;
@@ -1716,6 +1717,83 @@ pub struct AiPlanFixes {
 
 fn ga11_price_person(judge: Option<ObjId>, da: ObjId, fix_ga11: bool) -> Option<ObjId> {
     if fix_ga11 { Some(da) } else { judge }
+}
+
+#[cfg(test)]
+mod case_reference_tests {
+    use super::*;
+
+    fn case_world() -> (World, Vec<formats::chunks::Chunk>) {
+        use formats::save::misc::Chunk16Entry;
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let mut save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let raw = std::mem::take(&mut save.raw);
+        let mut w = World::from_save(save, tables);
+        crate::new_game::to_saved_layout(&mut w);
+        w.game.chunk16 = vec![
+            Chunk16Entry { b: [1, 1, 0, 0], b8: 1, v4: 91 },
+            Chunk16Entry { b: [3, 1, 0, 0], b8: 1, v4: 92 },
+        ];
+        let mut t = goal_tree(&w, 1);
+        t.set_root(40);
+        t.root.as_mut().unwrap().data[4..].copy_from_slice(&1u32.to_le_bytes());
+        store_goal_tree(&mut w, 1, &t);
+        assert_eq!(w.a_case_node_tag(w.gangs[1].boss, 0), 1);
+        (w, raw)
+    }
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn closed_case_goal_does_not_relink_to_case_zero() {
+        let (mut w, raw) = case_world();
+        let gang = w.gangs[1].boss;
+        assert_eq!(tree_turn(&mut w, 1).result, 2);
+        assert_eq!(w.a_case_node_tag(gang, 0), crate::world::A_CASE_NULL);
+        assert_eq!(w.game.chunk16[0].b8, 1);
+        assert_eq!(w.game.chunk16[1].b8, 0);
+        let root = crate::week::gang_data(&w, 1).tree.root.as_ref().unwrap();
+        assert_eq!(&root.head.f_08[4..], &[0; 4]);
+        assert_eq!(w.to_refs().gangs[1].0.tree.root.as_ref().unwrap().court_case, Some(None));
+        let bytes = formats::save::write::save_file(&w.to_save(raw), None).unwrap();
+        let save = formats::save::parse(&bytes).unwrap();
+        assert_eq!(&save.objects.chunk7.gang.tree.root.as_ref().unwrap().head.f_08[4..], &[0; 4]);
+        assert_eq!(save.refs.gangs[1].0.tree.root.as_ref().unwrap().court_case, Some(None));
+    }
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn weekly_case_cleanup_also_clears_saved_pointer() {
+        let (mut w, _) = case_world();
+        let gang = w.gangs[1].boss;
+        assert_eq!(crate::fix_refs::gang_tree_fix(&mut w, gang).cases_released, 1);
+        assert_eq!(w.a_case_node_tag(gang, 0), crate::world::A_CASE_NULL);
+        let root = crate::week::gang_data(&w, 1).tree.root.as_ref().unwrap();
+        assert_eq!(&root.head.f_08[4..], &[0; 4]);
+        assert_eq!(w.game.chunk16[0].b8, 1);
+        assert_eq!(w.game.chunk16[1].b8, 0);
+    }
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn missing_saved_case_is_null_after_load_but_first_case_resolves() {
+        let (w, raw) = case_world();
+        let mut save = w.to_save(raw);
+        // Remove one case while keeping the goal's saved reference to it.
+        save.game.chunk16.pop();
+        for (id, expected) in [(91, Some(91)), (92, None)] {
+            save.refs.gangs[1].0.tree.root.as_mut().unwrap().court_case = Some(Some(id));
+            let bytes = formats::save::write::save_file(&save, None).unwrap();
+            let decoded = formats::save::parse(&bytes).unwrap();
+            let loaded = World::from_save(decoded, w.tables.clone()).after_game_load_exact();
+            let refs = loaded.to_refs();
+            assert_eq!(refs.gangs[1].0.tree.root.as_ref().unwrap().court_case, Some(expected));
+            if expected.is_none() {
+                let root = crate::week::gang_data(&loaded, 1).tree.root.as_ref().unwrap();
+                assert_eq!(&root.head.f_08[4..], &[0; 4]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

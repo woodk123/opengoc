@@ -337,7 +337,7 @@ pub fn gang_tree_fix(w: &mut World, g: ObjId) -> TreeFix {
             continue;
         }
         w.game.chunk16[k].b8 = 0;
-        w.obj_mut(g).links[i].target = Ref::Null;
+        w.clear_case_node(g, i);
         r.cases_released += 1;
     }
     r

@@ -1047,6 +1047,9 @@ impl World {
                 unique_id_lists(&mut o.links, "items.+8", 2);
             }
         }
+        if saved {
+            self.resolve_saved_tree_cases();
+        }
         self.gang_tile_lists_load();
         // The scenario loader's street clean-up (`Game_load` 0x450F80): after the city chunk and its subs are read, the
         // lot-kind switch at 0x456340 clears the street furniture on the edges of a rectangle of blocks and removes the
