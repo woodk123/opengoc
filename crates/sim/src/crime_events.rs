@@ -519,14 +519,14 @@ pub fn detective_week(
         let withdraws = if fixes.gp1 { v <= 0 } else { v > 0 };
         if withdraws {
             ev.remove_witness(w, people);
-            ev.evidence = ev.evidence * 20 / 100;
+            ev.evidence = ev.evidence.wrapping_mul(20) / 100;
             if fixes.gp2 {
                 continue;
             }
         }
         i += 1;
     }
-    let solved = !ev.witnesses.is_empty() && i32::from(skill) + rng.below(50) + ev.evidence > 300;
+    let solved = !ev.witnesses.is_empty() && ev.evidence.wrapping_add(i32::from(skill) + rng.below(50)) > 300;
     if solved {
         ev.state = state::SOLVED;
         ev.timer = investigation;
@@ -556,10 +556,11 @@ pub fn cop_killer_add(a0: u32, n: u32) -> u32 {
 /// save's evidence 0x50 (213 <= 226) or off a business tile (no draw).
 pub fn fbi_leader_solves(kind: u8, skill: u8, evidence: i32, racket: Option<(i32, u8, u8)>, rng: &mut GameRng) -> bool {
     if kind < 0x2C {
-        (rng.next() & 0x1F) + i32::from(skill) + evidence > 255
+        evidence.wrapping_add((rng.next() & 0x1F) + i32::from(skill)) > 255
     } else {
         match racket {
-            Some((inc, s_af, s_b5)) => inc + i32::from(skill) + evidence > i32::from(s_af) + i32::from(s_b5) + 180,
+            Some((inc, s_af, s_b5)) => inc.wrapping_add(i32::from(skill)).wrapping_add(evidence)
+                > i32::from(s_af) + i32::from(s_b5) + 180,
             None => false,
         }
     }
@@ -569,9 +570,14 @@ pub fn fbi_leader_solves(kind: u8, skill: u8, evidence: i32, racket: Option<(i32
 /// random agent of list `+0xD8` becomes a leader, event state 2, 0x4F6BC0). `fbi_b4` is the FBI object's byte
 /// `+4` (the F.B.I. head's skill, `rand() % 80 - 0x80` = 128..207 at `Type22_init` 0x4F3EA0, saved as
 /// `Garage::f_4`; the leaders use their own `+0x70`). Same tests as [`fbi_leader_solves`] but with `fbi_b4` instead of the leader's
-/// skill and `>= 256` written as `x != 255 && x - 255 >= 0`.
+/// skill. For non-rackets 0x4F5F0B subtracts 255 before testing the sign and zero flags,
+/// unlike the direct signed comparison at 0x580ED4. The difference matters across signed wrap.
 pub fn fbi_starts_investigation(kind: u8, fbi_b4: u8, evidence: i32, racket: Option<(i32, u8, u8)>, rng: &mut GameRng) -> bool {
-    fbi_leader_solves(kind, fbi_b4, evidence, racket, rng)
+    if kind < 0x2C {
+        evidence.wrapping_add((rng.next() & 0x1F) + i32::from(fbi_b4)).wrapping_sub(255) > 0
+    } else {
+        fbi_leader_solves(kind, fbi_b4, evidence, racket, rng)
+    }
 }
 
 /// The weekly custody check of the police (list `+0xB8`) and FBI (list `+0xF8`) for a prisoner who is not an
@@ -799,6 +805,44 @@ mod tests {
         assert_eq!(rng.seed as i32, -1_177_495_883);
         assert_eq!((&w.judges[1].cases[..4], &w.judges[2].cases[..4]), (&[0, 0, 1, 0][..], &[-5, 0, 0, 0][..]));
         assert_eq!(w.attorneys[2].cases[..4], [1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn fbi_start_subtracts_before_the_signed_test() {
+        // Seed 42 makes the non-racket draw contribute 15. The two
+        // thresholds agree at ordinary values but differ at signed wrap.
+        for (weight, solve, start) in [(140, false, false), (141, true, true), (i32::MIN, false, true), (i32::MAX, false, true)] {
+            let mut leader = GameRng::new(42);
+            let mut pending = leader;
+            assert_eq!(fbi_leader_solves(0x25, 100, weight, None, &mut leader), solve);
+            assert_eq!(fbi_starts_investigation(0x25, 100, weight, None, &mut pending), start);
+            assert_eq!(leader, pending);
+            assert_ne!(leader.seed, 42);
+            let mut rng = GameRng::new(42);
+            let runner = Some((0, 30, 30));
+            assert_eq!(fbi_leader_solves(0x30, 100, weight, runner, &mut rng), solve);
+            assert_eq!(fbi_starts_investigation(0x30, 100, weight, runner, &mut rng), solve);
+            assert_eq!(rng.seed, 42);
+        }
+    }
+
+    #[test]
+    fn detective_full_width_evidence() {
+        // 0x7430DD..0x7430EE wraps the product before signed division.
+        // 0x743131 also wraps the sum used for the signed solve test.
+        for (fear, evidence, after, draws) in [(0, 0x12345678, 5_917_510, 0), (255, i32::MAX, i32::MAX, 1)] {
+            let mut people = [hood(1, true, 0), Person { witness: true, fear: [fear; 8], ..Person::default() }];
+            let mut e = ev(0x12, 2, 1, 3, evidence, 1);
+            e.investigator = Some(2);
+            e.witnesses = vec![1];
+            let mut rng = GameRng::new(42);
+            let result = detective_week(&mut e, &mut people, 2, 100, |_| false, 2, &mut rng, DetectiveFixes::default());
+            assert_eq!(result, Investigation::Continue);
+            assert_eq!((e.evidence, e.timer, e.witnesses.len()), (after, 3, draws));
+            let mut reference = GameRng::new(42);
+            for _ in 0..draws { reference.next(); }
+            assert_eq!(rng, reference);
+        }
     }
 
     /// Golden values: the detective's weekly 0x7425E0 (its event block, entered at 0x742FE4) in the emulator

@@ -83,6 +83,9 @@ pub fn on_message(p: &mut Person, w: &mut World, r: &mut PeopleRun, from: Option
         Handler::Staff => staff_on_message(p, w, r, from, code),
         Handler::Officer | Handler::Boss => {
             let Some(f) = from else {
+                if matches!(code, 2 | 5) && handler(p.body.class) == Handler::Boss {
+                    return crate::patrol::messages::tail_report(p, w);
+                }
                 if code == 6 && handler(p.body.class) == Handler::Boss {
                     crate::patrol::messages::car_arrived(p, w, r);
                     return;
@@ -927,6 +930,48 @@ pub fn ctx_message_with(ctx: &mut people::WorldCtx, to: u32, from: u32, code: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs the installed scenario and tables"]
+    fn lost_tail_with_no_target_still_recounts_the_squad() {
+        use super::super::{people::TickData, TickState};
+        let dir = formats::GameDir::locate(&[]).unwrap();
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let mut w = World::from_save(save, tables);
+        let id = w.objects.iter().enumerate().find(|(_, o)| o.class == crate::world::Class::T12)
+            .map(|(i, _)| ObjId(i as u32)).unwrap();
+        let mut p = Person::load(&w, id).unwrap();
+        p.body.life = 0;
+        let mut serial = 0;
+        let mut order = people::new_order(&mut serial);
+        order.f_10 = 0x1A;
+        p.order = Some(order);
+        let mut st = TickState::new(&w);
+        let TickState { map, anims, actions, sin, vehicle_anims, stubs, next_order_id, opts, unsaved, markers, .. } = &mut st;
+        let d = TickData { map, anims, actions, sin, vehicle_anims };
+        let mut r = PeopleRun { d: &d, opts: opts.people, stubs, next_order_id, g_16f0: false, unsaved, markers };
+        for class in [0x12, 0x14] {
+            p.body.class = class;
+            for code in [2, 5] {
+                p.goals.clear();
+                p.order.as_mut().unwrap().f_20.0 = 17;
+                on_message(&mut p, &mut w, &mut r, None, code);
+                assert_eq!(p.order.as_ref().unwrap().f_20.0, 0);
+                let mut tail = Goal::new(6);
+                tail.set_u32(0x18, 0x40);
+                p.goals.push_back(tail.clone());
+                p.goals.push_back(tail);
+                on_message(&mut p, &mut w, &mut r, None, code);
+                assert_eq!(p.order.as_ref().unwrap().f_20.0, 1);
+                p.goals.push_front(Goal::new(10));
+                p.order.as_mut().unwrap().f_20.0 = 17;
+                on_message(&mut p, &mut w, &mut r, None, code);
+                assert_eq!(p.order.as_ref().unwrap().f_20.0, 17);
+            }
+        }
+        assert!(r.stubs.0.is_empty());
+    }
 
     fn melee(phase: u8, target: u32, fl: u32) -> Goal {
         let mut g = Goal::new(13);

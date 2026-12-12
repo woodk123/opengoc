@@ -1319,7 +1319,11 @@ fn investigate(w: &mut World, d: ObjId, e: ObjId, rng: &mut GameRng, rep: &mut D
     let perps = crate::court_week::linked(w, e, "+0x10");
     let wits = crate::court_week::linked(w, e, "+0x1C");
     ev.perps = perps.iter().map(|&p| add(w, p, &mut people)).collect();
-    ev.witnesses = wits.iter().map(|&p| add(w, p, &mut people)).collect();
+    ev.witnesses = wits.iter().map(|&p| {
+        let i = add(w, p, &mut people);
+        people[i].witness = true;
+        i
+    }).collect();
     let me = add(w, d, &mut people);
     ev.investigator = link_of(w, e, "+0x2C").map(|i| add(w, i, &mut people));
     let ids = ids;
@@ -1331,6 +1335,14 @@ fn investigate(w: &mut World, d: ObjId, e: ObjId, rng: &mut GameRng, rep: &mut D
     let victim_police = link_of(w, e, "+0x44").is_some_and(|v| matches!(w.obj(v).class, Class::T11 | Class::T12 | Class::T13 | Class::T14));
     let wide = w.wide_bits.officer_bits.get(&d).copied().unwrap_or(0);
     let res = ce::detective_week(&mut ev, &mut people, me, skill, |g| if g < 4 { bits & (1 << g) != 0 } else { g < 8 && wide >> (g - 4) & 1 != 0 }, investigation, rng, fixes);
+    // 0x7430D8 calls 0x723BB0, which also clears the person's witness
+    // and status bits. Withdrawn witnesses are no longer linked when the
+    // event is eventually deleted, so the deletion pass cannot do this.
+    for (i, &p) in ids.iter().enumerate() {
+        if !people[i].witness && wits.contains(&p) {
+            release_witness(w, p);
+        }
+    }
     // Write back: state, timer, evidence, the witnesses left.
     if let ObjData::CrimeEvent(ed) = &mut w.obj_mut(e).data {
         ed.bits_14a = ev.state;
@@ -2860,7 +2872,10 @@ pub fn fbi_investigations(w: &mut World) -> Option<FbiInvestigations> {
         if w.tables.crimes.get(usize::from(kind)).is_some_and(|c| c.sentence != 0) {
             raid_event(w, fbi, gang, kind, evidence);
             if let ObjData::T22(t) = &mut w.obj_mut(fbi).data {
-                t.f_170[8 * g..8 * g + 8].fill(0);
+                // 0x4F5C62..0x4F5C65 clears the kind and weight only.
+                // The three intervening bytes survive in the saved record.
+                t.f_170[8 * g] = 0;
+                t.f_170[8 * g + 4..8 * g + 8].fill(0);
             }
             if let Some(h) = hood_base_mut(&mut w.obj_mut(gang).data) {
                 h.flags |= ce::flag84::WANTED;
@@ -3231,7 +3246,8 @@ pub fn accountant_checks(w: &mut World, fbi: ObjId, b4: u8, map: &Map) -> Accoun
 /// [`tax_evasion_event`], position `Pos_ctor` with sub-tile 0x30 / 0x30), owner FBI, appended to the FBI's events,
 /// `perp` its perpetrator, x / y = the business tile.
 pub(crate) fn business_event(w: &mut World, fbi: ObjId, kind: u8, x: i16, y: i16, perp: Option<ObjId>) -> ObjId {
-    let inv = w.tables.crimes.get(usize::from(kind)).map_or(0, |c| c.investigation);
+    // 0x4F6529 and 0x4F6616 retain both values set by 0x722DF0.
+    let (suspicion, inv) = w.tables.crimes.get(usize::from(kind)).map_or((0, 0), |c| (c.suspicion, c.investigation));
     let next_id = w.event_counter;
     w.event_counter = w.event_counter.wrapping_add(1);
     let ev = formats::save::objects::person::CrimeEvent {
@@ -3241,7 +3257,7 @@ pub(crate) fn business_event(w: &mut World, fbi: ObjId, kind: u8, x: i16, y: i16
         bits_14a: ce::state::PENDING,
         bits_14b: 2,
         bits_14c: 0,
-        evidence: 0,
+        evidence: u32::from(suspicion),
         weeks_left: inv,
         owner: 1,
         f_07: 0,
@@ -4010,6 +4026,90 @@ mod run17_tests {
         assert_eq!((h.f_04, h.f_06, s), (0x1234, 0x1234, 0x1236));
     }
     use super::*;
+
+    fn scene_world() -> World {
+        let dir = formats::GameDir::locate(&[]).expect("game installation");
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        World::from_save(save, tables)
+    }
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn fbi_raid_preserves_prosecution_padding() {
+        let mut w = scene_world();
+        let fbi = w.lists.t22.unwrap();
+        let ObjData::T22(t) = &mut w.obj_mut(fbi).data else { unreachable!() };
+        t.f_170[..8].copy_from_slice(&[0x25, 3, 5, 7, 255, 0, 0, 0]);
+        w.tables.crimes[0x25].sentence = 1;
+        let report = fbi_investigations(&mut w).unwrap();
+        assert_eq!(report.raids, 1);
+        let ObjData::T22(t) = &w.obj(fbi).data else { unreachable!() };
+        assert_eq!(&t.f_170[..8], &[0, 3, 5, 7, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn fbi_business_event_takes_evidence_from_the_crime_table() {
+        let mut w = scene_world();
+        let fbi = w.lists.t22.unwrap();
+        let perp = w.gangs[0].boss;
+        for kind in [0x3b, 0x3c] {
+            for suspicion in [0, 173, 255] {
+                let crime = &mut w.tables.crimes[usize::from(kind)];
+                crime.suspicion = suspicion;
+                crime.investigation = 7;
+                let e = business_event(&mut w, fbi, kind, 32, 64, Some(perp));
+                let ObjData::CrimeEvent(d) = &w.obj(e).data else { unreachable!() };
+                assert_eq!((d.evidence, d.weeks_left), (u32::from(suspicion), 7));
+                assert_eq!(crate::court_week::linked(&w, e, "+0x10"), [perp]);
+            }
+        }
+    }
+
+    /// 0x742FE4..0x74325F removes witnesses through 0x723BB0. Only
+    /// those removed lose +0x64 bits 13..16, even on a continuing case.
+    #[test]
+    #[ignore = "requires the installed Scene1 scenario"]
+    fn investigation_releases_withdrawn_witness_flags() {
+        use crate::tick::order_chain::{flags64, set_flags64};
+        use formats::save::objects::person::CrimeEvent;
+        let mut base = scene_world();
+        let police = base.lists.t21.unwrap();
+        let officer = base.obj(police).child_list("type11")[0];
+        let d = detective_from_policeman(&mut base, police, officer, DETECTIVE_LISTS[3], |p| {
+            p.f_70 = 100;
+            p.bits_90 = 0;
+        });
+        let p = base.gangs[1].boss;
+        let event = CrimeEvent {
+            pos: base.obj(p).data.entity().unwrap().pos.clone(), crime_type: 0x12, event_id: base.event_counter,
+            bits_14a: 2, bits_14b: 0, bits_14c: 0, evidence: 100, weeks_left: 3, owner: 0, f_07: 0, room: 1,
+        };
+        let e = base.add_object(Class::CrimeEvent, ObjData::CrimeEvent(Box::new(event)), Some((police, "events")));
+        set_link(&mut base, e, "+0x10", p);
+        set_link(&mut base, e, "+0x2C", d);
+        let witnesses: Vec<_> = base.objects.iter().enumerate().filter(|(_, o)| o.class == Class::Civilian)
+            .take(3).map(|(i, _)| ObjId(i as u32)).collect();
+        assert_eq!(witnesses.len(), 3);
+        for (i, &id) in witnesses.iter().enumerate() {
+            set_flags64(&mut base, id, 0x1e011);
+            base.obj_mut(e).links.push(Link { field: "+0x1C", at: [i as u32, 0, 0], target: Ref::To(id) });
+        }
+        for fixed in [false, true] {
+            let mut w = base.clone();
+            for (i, &id) in witnesses.iter().enumerate() {
+                let actor = w.obj_mut(id).data.actor_mut().unwrap();
+                actor.hostility[1] = 0;
+                actor.fear[1] = if fixed && i != 1 { 255 } else { 0 };
+            }
+            let mut rng = GameRng::new(12345);
+            let fixes = DetectiveFixes { gp1: fixed, gp2: fixed, gp7: fixed };
+            assert!(investigate(&mut w, d, e, &mut rng, &mut DetectivesWeek::default(), fixes));
+            assert_eq!(crate::court_week::linked(&w, e, "+0x1C"), [witnesses[1]]);
+            assert_eq!(witnesses.iter().map(|&id| flags64(&w, id)).collect::<Vec<_>>(), [0x11, 0x1e011, 0x11]);
+        }
+    }
 
     /// A weekly copy of a detective (and of that policeman back into a detective) starts with an empty message stack.
     #[test]

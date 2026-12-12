@@ -192,11 +192,35 @@ pub fn busy_answer(code: u8, order: Option<(u8, u16)>) -> BusyAnswer {
     }
 }
 
+/// 0x745E70 and 0x583400 count each tailing member once, including
+/// the leader. The reported target can be null when sight is lost.
+/// Neither handler reads the target for codes 2 and 5.
+pub(crate) fn tail_report(p: &mut Person, w: &World) {
+    if p.body.life != 0 || crate::tick::messages::busy_in_car(p) {
+        return;
+    }
+    let Some(order) = p.order.as_mut() else { return };
+    if order.f_10 == 0x20 && (people::order_flags(order) >> 10) & 0x1F == 2 {
+        return;
+    }
+    let tails = |gl: &crate::tick::goals::GoalQueue| gl.iter().any(|g| g.kind() == 6 && g.u32(0x18) & 0x40 != 0);
+    let mut n = u32::from(tails(&p.goals));
+    for &m in w.obj(p.id).child_list("members") {
+        if let Some(mp) = Person::load(w, m) {
+            n += u32::from(tails(&mp.goals));
+        }
+    }
+    order.f_20 = formats::save::objects::Wide(n);
+}
+
 /// The boss's handler (0x745E70 for detectives, 0x583400 for FBI leaders) on the boss in memory.
 pub fn boss_message(p: &mut Person, w: &mut World, r: &mut PeopleRun, st: &Street, from: ObjId, code: u8, o: OfficerOptions) {
     let Some(force) = officer::force_of(p.body.class) else { return };
     let detective = p.body.class == 0x12;
-    if p.body.life != 0 || (from == p.id && code != 2 && code != 5) {
+    if matches!(code, 2 | 5) {
+        return tail_report(p, w);
+    }
+    if p.body.life != 0 || from == p.id {
         return;
     }
     // slot +0xA4 = `Person_in_car` 0x5DDD60 (VtSlot, run 9). Busy in a car: codes 0 / 3 / 4 park the car (car
@@ -247,20 +271,6 @@ pub fn boss_message(p: &mut Person, w: &mut World, r: &mut PeopleRun, st: &Stree
                         }
                     }
                     mp.store(w);
-                }
-            }
-        }
-        2 | 5 => {
-            if p.order.is_some() {
-                let tails = |gl: &crate::tick::goals::GoalQueue| gl.iter().any(|g| g.kind() == 6 && g.u32(0x18) & 0x40 != 0);
-                let mut n = u32::from(tails(&p.goals));
-                for m in w.obj(p.id).child_list("members").to_vec() {
-                    if let Some(mp) = Person::load(w, m) {
-                        n += u32::from(tails(&mp.goals));
-                    }
-                }
-                if let Some(ord) = p.order.as_mut() {
-                    ord.f_20 = formats::save::objects::Wide(n);
                 }
             }
         }

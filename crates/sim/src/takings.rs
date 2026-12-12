@@ -270,7 +270,7 @@ fn move_to_hq(w: &mut World, id: ObjId, gang: ObjId) -> bool {
 /// end (`+0x84 & 0x200000`, `+0x11` = 2, `+0x5C` = 0) are checked in tests/run10_week2.rs.
 ///
 /// 1. `+0x5C..+0x5F` = 0; `+0x84` bits 0x20, 0x40000, 0x800000 cleared; the week counter in bits 5-7 of `+0xA0`
-///    ([`crate::hoods::age_a0`]) and `+0x28` bits 5/6, `+0xA4` (not in the World); the current order and the route list freed.
+///    ([`crate::hoods::age_a0`]) and `+0x28` bits 5/6, escort link `+0xA4` cleared; the current order and the route list freed.
 /// 2. With a gang: life state `+0x24` cleared, `+0x11` = 2, anim `+0x59` = `Sprite_anim_index(+0x58, 2)`,
 ///    `+0x0E` = `+0x10` = 0; not arrested → virtual `+4` (gang `+0x2D0`, [`move_to_hq`]).
 /// 3. `+0x9D` + 1 up to 255; suspicion −10 %; `+0x84 |= 0x200000`; wage demand / loyalty; underpaid → hostility
@@ -292,6 +292,8 @@ pub fn member_week(w: &mut World, id: ObjId, out: &mut Booked) {
     // here on, so its `+0x2C` links go (see `objects_week::hood_week_before`).
     crate::patrol::officer::week_clears_seen_links(&mut w.obj_mut(id).links);
     let o = w.obj_mut(id);
+    // 0x460326 clears the escort even for a member who stays under arrest.
+    o.links.retain(|l| l.field != "+0xA4");
     let Some(hb) = hood_base_mut(&mut o.data) else { return };
     hb.base.seen_by_gang = crate::gang_slots::GangBytes::ZERO;
     hb.flags &= !(0x20 | 0x4_0000 | 0x80_0000);
@@ -375,6 +377,31 @@ fn hood_base_mut(d: &mut ObjData) -> Option<&mut formats::save::objects::person:
 #[cfg(test)]
 mod unlinked_week_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the installed scenario and tables"]
+    fn linked_member_drops_escort_at_the_weekly_reset() {
+        use crate::patrol::officer::{link_obj, set_link};
+        let dir = formats::GameDir::locate(&[]).unwrap();
+        let tables = formats::tables::Tables::load(&dir).unwrap();
+        let save = formats::save::parse(&dir.read("Scenarios/Scene1.dat").unwrap()).unwrap();
+        let original = World::from_save(save, tables);
+        for arrested in [false, true] {
+            let mut w = original.clone();
+            let boss = w.gangs[0].boss;
+            let member = w.obj(boss).child_list("t1f_a")[0];
+            let officer = w.lists.t21.unwrap();
+            set_link(&mut w, member, "+0x74", Some(boss));
+            set_link(&mut w, member, "+0xA4", Some(officer));
+            let hb = hood_base_mut(&mut w.obj_mut(member).data).unwrap();
+            hb.flags = if arrested { 0x80 } else { 0 };
+            hb.loyalty = 200;
+            member_week(&mut w, member, &mut Booked::default());
+            assert_eq!(link_obj(&w, member, "+0xA4"), None);
+            assert_eq!(link_obj(&w, member, "+0x74"), Some(boss));
+            assert_eq!(w.obj(member).data.hood_base().unwrap().flags & 0x80 != 0, arrested);
+        }
+    }
 
     /// Fabricated hood fields and seed; the copied world supplies the map and class scaffolding.
     #[test]
